@@ -44,12 +44,22 @@ Two details that will look like bugs and aren't:
 ## Conventions
 
 - Secrets are server-side only. `SUPABASE_SERVICE_ROLE_KEY`, `ANTHROPIC_API_KEY` and
-  `GRADING_API_KEY` must never reach the client bundle.
-- RLS on every table, nothing granted to `anon`.
-- Guardrails in `src/lib/guardrails.ts` are enforced server-side, not just displayed.
-  They're limits on human behaviour that stop working if they're advisory.
-- Keep `card_analyses` and `drafts` separate — draft prose gets regenerated without
-  re-running the model.
+  `RH_SERVICE_PASSWORD` must never reach the client bundle. There is no
+  `GRADING_API_KEY` — the grading API authenticates via a Supabase Auth session
+  (`RH_SERVICE_EMAIL`/`RH_SERVICE_PASSWORD`), not an API key.
+- This app shares its Supabase project with the main ReverseHolo product — every
+  draft-queue table is prefixed `dq_` (`dq_submissions`, `dq_analyses`, `dq_drafts`,
+  `dq_posted_comments`) so it can't collide with product tables. RLS on every one,
+  nothing granted to `anon`. `supabase/migrations/0001_draft_queue.sql` is a record of
+  what's deployed — don't edit or re-run it casually.
+- `dq_analyses` is a pointer only (`report_id`/`status`/timestamps), kept separate from
+  `dq_drafts` so draft prose can be regenerated without re-running the model. The actual
+  predictions live on the product's `ai_grading_reports` table — read them live via
+  `getReport()` in `lib/grading/client.ts`, never copy them into a local table.
+- There is no local outcomes table. Actual grades go straight onto `ai_grading_reports`
+  via `recordActualGrade()` — see `/outcomes`.
+- Card images live in the private `dq-cards` bucket. Never call `getPublicUrl()` on it —
+  these are other people's photos from Reddit posts; use short-lived signed URLs.
 - Where an integration isn't ready, write a typed function with a `TODO` and a stub. Never
   fake data that looks real.
 
