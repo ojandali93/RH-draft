@@ -7,14 +7,15 @@ better replies to "should I grade this card?" posts on r/PokeGrading.
 
 The founder browses Reddit the way he always has. When he finds a post worth
 replying to, he comes here, pastes the post's URL, drops in the card images,
-and adds an optional note. The tool sends those images to his own
-card-grading model, gets back a predicted grade with subgrades, and asks
-Claude to draft a reply grounded in that specific analysis. He reads the
-draft, edits it if he wants, copies it, and posts it himself in Reddit's own
-comment box. The tool never sees the aftermath unless he comes back later
-and logs what actually happened — a ground-truth grade once the card comes
-back from grading — which is the `outcomes` table, kept only so the model's
-predictions can be checked against reality over time.
+and adds an optional note. The tool sends those images to ReverseHolo's own
+grading model, gets back a predicted grade with subgrades, and asks Claude to
+draft a reply grounded in that specific analysis. He reads the draft, edits
+it if he wants, copies it, and posts it himself in Reddit's own comment box.
+
+Once a card actually comes back from grading, he can log the real grade on
+`/outcomes` — that writes into the product's own calibration table
+(`ai_grading_reports`), the same dataset the ReverseHolo backend uses to
+check its own predictions. There's no separate local record of outcomes.
 
 Nothing in this repo posts a comment, casts a vote, sends a message, or
 submits anything to Reddit. That's covered in detail below because it's the
@@ -63,13 +64,24 @@ how it handles Reddit's various image-post shapes.
 
 - **Next.js 15** (App Router, TypeScript, `src/` directory), **Tailwind CSS
   v4** for styling.
-- **Supabase** (Postgres + Storage) for persistence. Row Level Security is
-  enabled on every table with no grants to `anon` — all reads/writes go
-  through the server using the service role key, since this is a
-  single-user tool with no public client-side table access. See
-  `supabase/migrations/0001_initial.sql`.
-- **Anthropic SDK** (`@anthropic-ai/sdk`) drafts reply text from the
-  grading model's output, per the policy in `src/lib/drafting/prompt.ts`.
+- **Supabase** (Postgres + Storage) — **the same project the main
+  ReverseHolo product uses**, not a project of its own. Two reasons: the
+  grading service user has to authenticate against the same auth server the
+  ReverseHolo API validates tokens with, and outcome tracking writes
+  directly into the product's `ai_grading_reports` table. Because the
+  project is shared, every draft-queue table is prefixed `dq_` so it can't
+  collide with product tables. RLS is enabled on every `dq_*` table with no
+  grants to `anon` — all reads/writes go through the server using the
+  service role key. See `supabase/migrations/0001_draft_queue.sql`, which
+  is a record of what's deployed, not something this app runs itself.
+- **ReverseHolo's own grading API** (`src/lib/grading/client.ts`) — auth is
+  a Supabase Auth session for a dedicated service user, not an API key.
+  Analysis is asynchronous: `POST /grading/ai-analyze` returns a `reportId`
+  immediately and the backend grades the card in the background for
+  30–120 seconds, so this app never blocks a request on it — see "How
+  grading actually runs" below.
+- **Anthropic SDK** (`@anthropic-ai/sdk`) drafts reply text once a report
+  finishes, per the policy in `src/lib/drafting/prompt.ts`.
 - **Vitest** for tests.
 
 ### Folder map
@@ -79,15 +91,16 @@ src/
   app/
     layout.tsx               top nav (Queue / Submit / Outcomes)
     page.tsx                 redirects to /queue
-    queue/page.tsx           submissions awaiting review
-    submit/page.tsx          paste a URL, drop images, optional note
-    submit/actions.ts        server action: creates the submission row + uploads images
-    review/[id]/page.tsx     one submission: analysis, draft, edit, copy, mark posted
-    review/[id]/actions.ts   server actions for edit/copy/posted/skip status updates
-    outcomes/page.tsx        posted comments with no ground-truth grade logged yet
+    queue/page.tsx            submissions awaiting review
+    submit/page.tsx           paste a URL, drop images, optional note
+    submit/actions.ts         server action: creates the submission row + uploads images
+    review/[id]/page.tsx      one submission: analysis (polls while processing), draft, edit, copy, mark posted
+    review/[id]/actions.ts    server actions for edit/copy/posted/skip status updates
+    outcomes/page.tsx         posted comments whose report has no actual grade recorded yet
+    outcomes/actions.ts       server action: records the actual grade via recordActualGrade()
     api/
-      analyze/route.ts       POST: submission's images -> grading model -> card_analyses
-      draft/route.ts         POST: analysis -> Claude -> drafts
+      analyze/route.ts        POST: kicks off grading (async — returns immediately with a reportId)
+      draft/route.ts          POST: completed report -> Claude -> dq_drafts
   components/
     ImageDropzone.tsx        drag/drop + picker for card images
     GradeBadge.tsx           predicted grade + subgrade breakdown
@@ -96,41 +109,85 @@ src/
   lib/
     supabase/client.ts       browser client (anon key; RLS blocks table access)
     supabase/server.ts       server client + service-role client
-    grading/client.ts        calls GRADING_API_URL — stubbed, see below
+    grading/client.ts        ReverseHolo's own grading API — auth, async analyze, report reads, outcome writes
     drafting/prompt.ts       the comment-writing policy given to Claude
     drafting/generate.ts     the Claude call
-    guardrails.ts            daily/ratio/cooldown limit checks
+    guardrails.ts            calls dq_usage_today() rather than counting in TypeScript
     reddit/client.ts         READ-ONLY Reddit client — not wired into the app yet
     reddit/extract.ts        image URL extraction from Reddit post JSON
     reddit/extract.test.ts   fixtures covering all five image-post shapes
   types/index.ts
 supabase/
-  migrations/0001_initial.sql
+  migrations/0001_draft_queue.sql   record of the deployed schema — do not edit or re-run casually
 ```
+
+## How grading actually runs
+
+`dq_analyses` does **not** store predictions — it stores a pointer:
+`report_id`, `status`, and timestamps. The actual grade, subgrades, issues,
+strengths, and recommendation all live on `ai_grading_reports` in the
+product schema, and are read live via `getReport(reportId)` — never copied
+into a local table, so there's exactly one copy of the model's output to
+ever be wrong about.
+
+The flow:
+
+1. `/api/analyze` downloads the submission's first two images from
+   `dq-cards`, calls `startAnalysis()`, and immediately stores
+   `{ report_id, status: "processing" }` in `dq_analyses`. It does **not**
+   wait for grading to finish — Gemini takes 30–120 seconds, and awaiting
+   that inside a serverless handler risks a timeout.
+2. `/review/[id]` calls `getReport(report_id)` on every load. While the
+   report is still processing, `ReviewClient` polls (re-fetches the page)
+   every 5 seconds until it flips to `completed` or `failed`.
+3. Once `completed`, `/api/draft` reads the report, converts it to plain
+   facts (`toDraftFacts()`), and asks Claude to write a reply grounded in
+   exactly those facts — nothing invented beyond what the model actually
+   said.
+
+The first two images added on `/submit` are sent as front/back — there's a
+note on the form about this; extra images beyond the first two aren't sent
+to the grading model yet.
 
 ## Guardrails
 
-Enforced server-side in `src/lib/guardrails.ts`, surfaced in
-`GuardrailBanner` on `/queue`. These are soft limits the founder sees before
-he decides to post — nothing here blocks an API call, because there's no
-Reddit API call to block:
+Enforced server-side via `dq_usage_today()`, a Postgres function in
+`supabase/migrations/0001_draft_queue.sql`, called from
+`src/lib/guardrails.ts` and surfaced in `GuardrailBanner` on `/queue`.
+Counting happens in SQL against `dq_posted_comments`/`dq_drafts` directly, so
+the limit can't drift from what TypeScript thinks happened. These are soft
+limits the founder sees before he decides to post — nothing here blocks an
+API call, because there's no Reddit API call to block:
 
-- At most 3 drafts marked "copied" per day.
-- No more than 1 in 4 posted comments mentioning ReverseHolo.
-- A 14-day cooldown before replying to the same Reddit author twice.
+- At most 3 comments posted per day.
+- No more than 1 of the last 4 posted comments mentioning ReverseHolo.
+- A 14-day cooldown before replying to the same Reddit author twice (checked
+  directly against `dq_posted_comments` / `dq_submissions`).
+
+## Storage
+
+Card images live in **`dq-cards`**, a private Supabase Storage bucket —
+these are other people's photos pulled from Reddit posts, and publishing
+them would break the read-only commitment made in the Reddit API
+application. Nothing in this app calls `getPublicUrl()` on it. Where an
+image needs to be shown (e.g. the thumbnails on `/review/[id]`), the server
+generates a short-lived signed URL (`createSignedUrl`, 5-minute TTL) instead.
 
 ## Database
 
-See `supabase/migrations/0001_initial.sql` for the full schema:
-`submissions`, `card_analyses`, `drafts`, `posted_comments`, `outcomes`, plus
-a private Storage bucket named `cards`. Analyses and drafts are kept as
-separate tables on purpose — draft prose can be regenerated from an existing
-analysis without re-running the grading model, and later a new
-`model_version` can be compared against the same historical submissions.
+See `supabase/migrations/0001_draft_queue.sql` for the full deployed schema:
+`dq_submissions`, `dq_analyses`, `dq_drafts`, `dq_posted_comments`, the
+`dq_usage_today()` guardrail function, and the private `dq-cards` bucket.
+This file is a **record of what's already applied to the shared ReverseHolo
+Supabase project** — don't edit it or re-run it as part of normal
+development; if the schema needs to change, that happens as a new migration
+reviewed the same way the original was.
 
-RLS is on for every table with no `anon`/`authenticated` grants; the app
-talks to Postgres exclusively through the service-role client in
-`lib/supabase/server.ts`.
+There is deliberately no local outcomes table. Actual grades are recorded
+straight onto `ai_grading_reports` (`actual_grade`, `actual_company`,
+`actual_cert`, `actual_recorded_at`) via `recordActualGrade()`, which calls
+`PATCH /api/v1/grading/ai-reports/:id/actual` on the ReverseHolo backend —
+see `/outcomes`.
 
 ## Setup
 
@@ -142,14 +199,17 @@ talks to Postgres exclusively through the service-role client in
 
    | Variable | Notes |
    |---|---|
-   | `NEXT_PUBLIC_SUPABASE_URL` | Your Supabase project URL |
-   | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Anon key (RLS blocks table access with this alone) |
+   | `NEXT_PUBLIC_SUPABASE_URL` | The **ReverseHolo** project's URL — this app has no Supabase project of its own |
+   | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Anon key (RLS blocks `dq_*` table access with this alone) |
    | `SUPABASE_SERVICE_ROLE_KEY` | Server-only. Never expose to the browser. |
+   | `GRADING_API_URL` | ReverseHolo backend, including `/api/v1` |
+   | `RH_SERVICE_EMAIL` / `RH_SERVICE_PASSWORD` | A dedicated service user in Supabase Auth. There is no API-key path — the app signs in as this user. It needs an active subscription row granting the `ai_grading` feature (see migration section 5) — **not** `admin`. |
    | `ANTHROPIC_API_KEY` | Used by `lib/drafting/generate.ts` |
-   | `GRADING_API_URL` / `GRADING_API_KEY` | The founder's own grading model endpoint |
-   | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` / `REDDIT_USER_AGENT` | Pending Data API approval — unused today, see below |
+   | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` / `REDDIT_USER_AGENT` | Pending Data API approval — unused today, see above |
 
-3. Run the migration against your Supabase project (`supabase/migrations/0001_initial.sql`), via the Supabase CLI or the SQL editor in the dashboard.
+3. The migration is already applied to the shared project — you shouldn't
+   need to run it. If you're bootstrapping a fresh environment, run
+   `supabase/migrations/0001_draft_queue.sql` once against it.
 4. `npm run dev` — app runs at `http://localhost:3000`.
 
 ## Testing
@@ -166,12 +226,6 @@ recursion safety, text-only posts) and `src/lib/reddit/client.test.ts`
 
 ## What's stubbed
 
-- **`src/lib/grading/client.ts`** — `gradeCard()` throws with a clear `TODO`
-  instead of returning fake data. The founder's grading model is a separate,
-  pre-existing service; this function is typed against its expected
-  contract but isn't implemented until that HTTP contract is finalized.
-  `/api/analyze` surfaces the resulting error as a 501 rather than silently
-  succeeding.
 - **`src/lib/reddit/client.ts` and `src/lib/reddit/extract.ts`** — fully
   implemented and tested, but **not imported anywhere in the app**. Pending
   Reddit Data API access; see "Reddit interaction" above.
@@ -179,3 +233,7 @@ recursion safety, text-only posts) and `src/lib/reddit/client.test.ts`
   includes a cookie-aware `createServerSupabaseClient()` for when a real
   session is added later; today every route uses the service-role client
   directly.
+- Front/back image assignment on `/submit` is positional (first image =
+  front, second = back) rather than an explicit picker — fine for one
+  person uploading two photos at a time, but the first thing to improve if
+  that stops being true.

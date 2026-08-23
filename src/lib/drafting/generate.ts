@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { CardAnalysis } from "@/types";
+import type { toDraftFacts } from "@/lib/grading/client";
 import { COMMENT_POLICY_SYSTEM_PROMPT } from "./prompt";
 
 const MODEL = "claude-opus-5";
@@ -16,11 +16,11 @@ function getClient(): Anthropic {
   return client;
 }
 
+/** The exact shape lib/grading/client.ts's toDraftFacts() produces. */
+export type DraftFacts = ReturnType<typeof toDraftFacts>;
+
 export interface GenerateDraftParams {
-  analysis: Pick<
-    CardAnalysis,
-    "predicted_grade" | "subgrades" | "confidence" | "model_version"
-  >;
+  facts: DraftFacts;
   /** Post title / context, so the draft can reference the actual card. */
   postTitle?: string | null;
   /** Note the founder typed in on /submit, if any. */
@@ -28,26 +28,66 @@ export interface GenerateDraftParams {
 }
 
 /**
+ * Renders the facts toDraftFacts() extracted from a completed
+ * ai_grading_reports row into the plain-text block Claude sees. Only
+ * fields actually present on the report are included — this is what
+ * keeps rule 6 in the prompt ("never fabricate a detail not present in
+ * the grading model's output") enforceable rather than aspirational.
+ */
+function formatFacts(facts: DraftFacts): string {
+  const lines: string[] = [];
+
+  if (facts.displayScore != null) {
+    lines.push(`Overall predicted score: ${facts.displayScore}/10`);
+  }
+  if (facts.tpScore != null) {
+    lines.push(`TruePoint score: ${facts.tpScore}/100`);
+  }
+  lines.push(
+    `Subgrades — centering: ${facts.subgrades.centering ?? "n/a"}, ` +
+      `corners: ${facts.subgrades.corners ?? "n/a"}, ` +
+      `edges: ${facts.subgrades.edges ?? "n/a"}, ` +
+      `surface: ${facts.subgrades.surface ?? "n/a"}`
+  );
+  if (facts.centeringRatio.front || facts.centeringRatio.back) {
+    lines.push(
+      `Centering ratio — front: ${facts.centeringRatio.front ?? "n/a"}, ` +
+        `back: ${facts.centeringRatio.back ?? "n/a"}`
+    );
+  }
+  if (facts.predictedPsa != null) lines.push(`Predicted PSA grade: ${facts.predictedPsa}`);
+  if (facts.predictedBgs != null) lines.push(`Predicted BGS grade: ${facts.predictedBgs}`);
+  if (facts.predictedCgc != null) lines.push(`Predicted CGC grade: ${facts.predictedCgc}`);
+  if (facts.issues.length > 0) {
+    lines.push(`Issues noted: ${facts.issues.join("; ")}`);
+  }
+  if (facts.strengths.length > 0) {
+    lines.push(`Strengths noted: ${facts.strengths.join("; ")}`);
+  }
+  if (facts.confidence != null) {
+    lines.push(`Model confidence: ${facts.confidence}`);
+  }
+  lines.push(`Verdict: ${facts.verdict} — ${facts.verdictReason}`);
+
+  return lines.join("\n");
+}
+
+/**
  * Calls Claude to draft a suggested reply body. Returns plain text only —
  * this function has no knowledge of Reddit's API and cannot post
  * anything; the caller (POST /api/draft) persists the result to the
- * `drafts` table for a human to read, edit, and copy by hand.
+ * dq_drafts table for a human to read, edit, and copy by hand.
  */
-export async function generateDraft(
-  params: GenerateDraftParams
-): Promise<string> {
-  const { analysis, postTitle, note } = params;
+export async function generateDraft(params: GenerateDraftParams): Promise<string> {
+  const { facts, postTitle, note } = params;
 
   const userContent = [
     postTitle ? `Post title: ${postTitle}` : null,
     note ? `Founder's note: ${note}` : null,
-    `Grading model version: ${analysis.model_version}`,
-    `Predicted grade: ${analysis.predicted_grade}`,
-    `Subgrades: centering ${analysis.subgrades.centering}, corners ${analysis.subgrades.corners}, edges ${analysis.subgrades.edges}, surface ${analysis.subgrades.surface}`,
-    `Confidence: ${analysis.confidence}`,
+    formatFacts(facts),
   ]
     .filter(Boolean)
-    .join("\n");
+    .join("\n\n");
 
   const response = await getClient().messages.create({
     model: MODEL,

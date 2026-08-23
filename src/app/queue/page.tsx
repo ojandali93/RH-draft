@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 
 const STATUS_STYLES: Record<Submission["status"], string> = {
   new: "bg-neutral-100 text-neutral-700",
+  analyzing: "bg-blue-100 text-blue-700",
   analyzed: "bg-blue-100 text-blue-700",
   drafted: "bg-purple-100 text-purple-700",
   posted: "bg-emerald-100 text-emerald-700",
@@ -17,16 +18,17 @@ const STATUS_STYLES: Record<Submission["status"], string> = {
 async function getQueue(): Promise<Submission[]> {
   const supabase = createServiceRoleClient();
   const { data, error } = await supabase
-    .from("submissions")
+    .from("dq_submissions")
     .select("*")
     .neq("status", "posted")
     .neq("status", "skipped")
     .order("created_at", { ascending: false });
 
   if (error) {
-    // Table probably doesn't exist yet if migrations haven't run —
-    // render an empty queue rather than crashing the page.
-    console.error("[queue] failed to load submissions:", error.message);
+    // Table probably doesn't exist yet if the migration hasn't been run
+    // against this Supabase project — render an empty queue rather than
+    // crashing the page.
+    console.error("[queue] failed to load dq_submissions:", error.message);
     return [];
   }
 

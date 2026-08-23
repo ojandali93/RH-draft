@@ -8,68 +8,60 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
  * enforcement is "warn in the UI," not "block an API call."
  */
 
-export const MAX_DRAFTS_COPIED_PER_DAY = 3;
-export const MAX_PRODUCT_MENTION_RATIO = 1 / 4;
+export const MAX_COMMENTS_PER_DAY = 3;
+export const MAX_MENTIONS_IN_LAST_FOUR = 1;
 export const AUTHOR_COOLDOWN_DAYS = 14;
 
 export interface GuardrailStatus {
-  draftsCopiedToday: number;
-  draftsCopiedLimit: number;
-  draftsCopiedRemaining: number;
-  productMentionRatio: number;
-  productMentionLimit: number;
-  productMentionOverLimit: boolean;
+  commentsToday: number;
+  commentsPerDayLimit: number;
+  commentsRemainingToday: number;
+  /** Count (not a ratio) of the last 4 posted comments that mention ReverseHolo. */
+  mentionsLastFour: number;
+  mentionsLastFourLimit: number;
+  mentionsOverLimit: boolean;
+}
+
+interface UsageTodayRow {
+  comments_today: number;
+  mentions_last_four: number;
 }
 
 /**
- * Reads today's activity from `drafts` / `posted_comments` and computes
- * where the founder stands against the limits above. Called from a
- * Server Component to render GuardrailBanner.
+ * Reads today's usage from dq_usage_today(), a Postgres function defined
+ * in supabase/migrations/0001_draft_queue.sql. Counting happens in SQL,
+ * against dq_posted_comments / dq_drafts directly, rather than in
+ * TypeScript, so the limit can't drift from what's actually in the
+ * database.
  */
 export async function getGuardrailStatus(): Promise<GuardrailStatus> {
   const supabase = createServiceRoleClient();
 
-  const startOfDay = new Date();
-  startOfDay.setHours(0, 0, 0, 0);
+  const { data, error } = await supabase
+    .rpc("dq_usage_today")
+    .single<UsageTodayRow>();
 
-  const { count: draftsCopiedToday } = await supabase
-    .from("drafts")
-    .select("id", { count: "exact", head: true })
-    .eq("status", "copied")
-    .gte("created_at", startOfDay.toISOString());
+  if (error) {
+    throw new Error(`Failed to load dq_usage_today(): ${error.message}`);
+  }
 
-  const { data: recentComments } = await supabase
-    .from("posted_comments")
-    .select("draft_id, drafts(mentions_product)")
-    .order("posted_at", { ascending: false })
-    .limit(20);
-
-  const total = recentComments?.length ?? 0;
-  const mentioning =
-    recentComments?.filter((row) => {
-      const draft = row.drafts as unknown as { mentions_product: boolean } | null;
-      return draft?.mentions_product === true;
-    }).length ?? 0;
-
-  const productMentionRatio = total > 0 ? mentioning / total : 0;
+  const commentsToday = Number(data?.comments_today ?? 0);
+  const mentionsLastFour = Number(data?.mentions_last_four ?? 0);
 
   return {
-    draftsCopiedToday: draftsCopiedToday ?? 0,
-    draftsCopiedLimit: MAX_DRAFTS_COPIED_PER_DAY,
-    draftsCopiedRemaining: Math.max(
-      0,
-      MAX_DRAFTS_COPIED_PER_DAY - (draftsCopiedToday ?? 0)
-    ),
-    productMentionRatio,
-    productMentionLimit: MAX_PRODUCT_MENTION_RATIO,
-    productMentionOverLimit: productMentionRatio > MAX_PRODUCT_MENTION_RATIO,
+    commentsToday,
+    commentsPerDayLimit: MAX_COMMENTS_PER_DAY,
+    commentsRemainingToday: Math.max(0, MAX_COMMENTS_PER_DAY - commentsToday),
+    mentionsLastFour,
+    mentionsLastFourLimit: MAX_MENTIONS_IN_LAST_FOUR,
+    mentionsOverLimit: mentionsLastFour > MAX_MENTIONS_IN_LAST_FOUR,
   };
 }
 
 /**
  * Checks whether the founder has replied to this Reddit author within the
  * last AUTHOR_COOLDOWN_DAYS days. `author` is the Reddit username as
- * recorded on the `submissions` row, not looked up live.
+ * recorded on the dq_submissions row, not looked up live.
  */
 export async function isAuthorInCooldown(author: string): Promise<boolean> {
   if (!author) return false;
@@ -79,9 +71,9 @@ export async function isAuthorInCooldown(author: string): Promise<boolean> {
   cutoff.setDate(cutoff.getDate() - AUTHOR_COOLDOWN_DAYS);
 
   const { data } = await supabase
-    .from("posted_comments")
-    .select("id, submissions!inner(author)")
-    .eq("submissions.author", author)
+    .from("dq_posted_comments")
+    .select("id, dq_submissions!inner(author)")
+    .eq("dq_submissions.author", author)
     .gte("posted_at", cutoff.toISOString())
     .limit(1);
 

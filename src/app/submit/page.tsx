@@ -8,6 +8,8 @@ export default function SubmitPage() {
   const [redditUrl, setRedditUrl] = useState("");
   const [title, setTitle] = useState("");
   const [author, setAuthor] = useState("");
+  const [cardName, setCardName] = useState("");
+  const [setName, setSetName] = useState("");
   const [note, setNote] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -21,6 +23,8 @@ export default function SubmitPage() {
     formData.set("reddit_url", redditUrl);
     formData.set("title", title);
     formData.set("author", author);
+    formData.set("card_name", cardName);
+    formData.set("set_name", setName);
     formData.set("note", note);
     for (const file of files) {
       formData.append("images", file);
@@ -81,9 +85,37 @@ export default function SubmitPage() {
           />
         </label>
 
+        <div className="grid grid-cols-2 gap-4">
+          <label className="flex flex-col gap-1 text-sm font-medium">
+            Card name (optional)
+            <input
+              type="text"
+              value={cardName}
+              onChange={(e) => setCardName(e.target.value)}
+              placeholder="Charizard"
+              className="rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal focus:border-neutral-500 focus:outline-none"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm font-medium">
+            Set name (optional)
+            <input
+              type="text"
+              value={setName}
+              onChange={(e) => setSetName(e.target.value)}
+              placeholder="Base Set"
+              className="rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal focus:border-neutral-500 focus:outline-none"
+            />
+          </label>
+        </div>
+
         <div className="flex flex-col gap-1 text-sm font-medium">
           Card images
           <ImageDropzone files={files} onChange={setFiles} disabled={isPending} />
+          <p className="text-xs font-normal text-neutral-400">
+            The grading model needs a front and a back — the first image
+            you add is sent as the front, the second as the back. Extra
+            images beyond that aren&rsquo;t used for grading yet.
+          </p>
         </div>
 
         <label className="flex flex-col gap-1 text-sm font-medium">

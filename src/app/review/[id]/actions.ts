@@ -11,7 +11,7 @@ import type { DraftStatus } from "@/types";
 export async function saveEditedDraft(draftId: string, editedBody: string) {
   const supabase = createServiceRoleClient();
   const { error } = await supabase
-    .from("drafts")
+    .from("dq_drafts")
     .update({ edited_body: editedBody })
     .eq("id", draftId);
 
@@ -26,7 +26,7 @@ export async function saveEditedDraft(draftId: string, editedBody: string) {
 export async function markDraftCopied(draftId: string) {
   const supabase = createServiceRoleClient();
   const { error } = await supabase
-    .from("drafts")
+    .from("dq_drafts")
     .update({ status: "copied" satisfies DraftStatus })
     .eq("id", draftId);
 
@@ -47,7 +47,7 @@ export async function markPosted(
 ) {
   const supabase = createServiceRoleClient();
 
-  const { error: insertError } = await supabase.from("posted_comments").insert({
+  const { error: insertError } = await supabase.from("dq_posted_comments").insert({
     submission_id: submissionId,
     draft_id: draftId,
     body_final: finalBody,
@@ -55,9 +55,9 @@ export async function markPosted(
   });
   if (insertError) throw new Error(insertError.message);
 
-  await supabase.from("drafts").update({ status: "posted" }).eq("id", draftId);
+  await supabase.from("dq_drafts").update({ status: "posted" }).eq("id", draftId);
   await supabase
-    .from("submissions")
+    .from("dq_submissions")
     .update({ status: "posted" })
     .eq("id", submissionId);
 
@@ -65,11 +65,11 @@ export async function markPosted(
   revalidatePath("/queue");
 }
 
-export async function skipSubmission(submissionId: string) {
+export async function skipSubmission(submissionId: string, reason?: string) {
   const supabase = createServiceRoleClient();
   await supabase
-    .from("submissions")
-    .update({ status: "skipped" })
+    .from("dq_submissions")
+    .update({ status: "skipped", skip_reason: reason ?? null })
     .eq("id", submissionId);
 
   revalidatePath("/queue");

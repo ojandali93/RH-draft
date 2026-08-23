@@ -1,23 +1,48 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { GradeBadge } from "@/components/GradeBadge";
 import { DraftEditor } from "@/components/DraftEditor";
 import type { CardAnalysis, Draft, Submission } from "@/types";
+// Type-only: lib/grading/client.ts signs in as a service user with
+// server-only credentials and must never be bundled into client code.
+import type { GradingReport } from "@/lib/grading/client";
 import { markDraftCopied, markPosted, saveEditedDraft, skipSubmission } from "./actions";
 
 interface ReviewClientProps {
   submission: Submission;
   analysis: CardAnalysis | null;
+  report: GradingReport | null;
   draft: Draft | null;
+  /** Short-lived signed URLs (dq-cards is private — never a public URL). */
+  imageUrls: string[];
 }
 
-export function ReviewClient({ submission, analysis, draft }: ReviewClientProps) {
+const POLL_INTERVAL_MS = 5000;
+
+export function ReviewClient({
+  submission,
+  analysis,
+  report,
+  draft,
+  imageUrls,
+}: ReviewClientProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [actionError, setActionError] = useState<string | null>(null);
   const [permalink, setPermalink] = useState("");
+
+  const isProcessing = Boolean(analysis) && report?.status === "processing";
+
+  // Grading runs in the background for 30-120s — poll by re-fetching the
+  // server component until the report finishes, rather than blocking on
+  // it anywhere in a request handler.
+  useEffect(() => {
+    if (!isProcessing) return;
+    const interval = setInterval(() => router.refresh(), POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [isProcessing, router]);
 
   const runAnalyze = () => {
     setActionError(null);
@@ -91,33 +116,77 @@ export function ReviewClient({ submission, analysis, draft }: ReviewClientProps)
         {submission.author && (
           <p className="text-sm text-neutral-500">by u/{submission.author}</p>
         )}
+        {(submission.card_name || submission.set_name) && (
+          <p className="text-sm text-neutral-500">
+            {[submission.card_name, submission.set_name].filter(Boolean).join(" · ")}
+          </p>
+        )}
         {submission.note && (
           <p className="rounded-md bg-neutral-100 p-3 text-sm text-neutral-700">
             {submission.note}
           </p>
         )}
+        {imageUrls.length > 0 && (
+          <div className="flex gap-2 pt-1">
+            {imageUrls.map((url, i) => (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                key={url}
+                src={url}
+                alt={i === 0 ? "Front" : i === 1 ? "Back" : `Image ${i + 1}`}
+                className="h-24 w-24 rounded-md border border-neutral-200 object-cover"
+              />
+            ))}
+          </div>
+        )}
       </div>
 
       <section className="flex flex-col gap-3 rounded-lg border border-neutral-200 bg-white p-4">
         <h2 className="text-sm font-semibold text-neutral-500">Analysis</h2>
-        <GradeBadge
-          predictedGrade={analysis?.predicted_grade ?? null}
-          subgrades={analysis?.subgrades ?? null}
-          confidence={analysis?.confidence ?? null}
-        />
+
         {!analysis && (
-          <button
-            onClick={runAnalyze}
-            disabled={isPending || submission.image_paths.length === 0}
-            className="self-start rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
-          >
-            {isPending ? "Analyzing…" : "Run grading model"}
-          </button>
+          <>
+            <GradeBadge predictedGrade={null} subgrades={null} />
+            <button
+              onClick={runAnalyze}
+              disabled={isPending || submission.image_paths.length < 2}
+              className="self-start rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
+            >
+              {isPending ? "Starting…" : "Run grading model"}
+            </button>
+            {submission.image_paths.length < 2 && (
+              <p className="text-xs text-neutral-400">
+                Needs a front and back image — this submission has fewer
+                than 2.
+              </p>
+            )}
+          </>
         )}
-        {submission.image_paths.length === 0 && !analysis && (
-          <p className="text-xs text-neutral-400">
-            No images on this submission yet.
+
+        {analysis && isProcessing && (
+          <p className="text-sm text-neutral-500">
+            Analyzing… this usually takes 30–120 seconds. This page checks
+            back automatically.
           </p>
+        )}
+
+        {analysis && report?.status === "failed" && (
+          <p className="text-sm text-rose-600">
+            Grading failed: {report.recommendation_reason || "no reason given."}
+          </p>
+        )}
+
+        {analysis && report?.status === "completed" && (
+          <GradeBadge
+            predictedGrade={report.overall_score}
+            subgrades={{
+              centering: report.centering,
+              corners: report.corners,
+              edges: report.edges,
+              surface: report.surface,
+            }}
+            confidence={report.confidence}
+          />
         )}
       </section>
 
@@ -157,7 +226,7 @@ export function ReviewClient({ submission, analysis, draft }: ReviewClientProps)
         ) : (
           <button
             onClick={runDraft}
-            disabled={isPending || !analysis}
+            disabled={isPending || report?.status !== "completed"}
             className="self-start rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
           >
             {isPending ? "Drafting…" : "Generate draft"}

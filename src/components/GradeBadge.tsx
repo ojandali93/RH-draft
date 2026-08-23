@@ -43,8 +43,11 @@ export function GradeBadge({
           Predicted {predictedGrade.toFixed(1)}
         </span>
         {typeof confidence === "number" && (
+          // ai_grading_reports.confidence's scale isn't documented in the
+          // grading client's types — shown raw rather than guessing it's a
+          // 0-1 ratio and multiplying into a wrong-looking percentage.
           <span className="text-xs text-neutral-500">
-            {Math.round(confidence * 100)}% confidence
+            confidence {confidence.toFixed(2)}
           </span>
         )}
       </div>

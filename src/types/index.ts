@@ -1,13 +1,20 @@
 /**
  * Shared domain types for reverseholo-draft-queue.
  *
- * These mirror the tables defined in supabase/migrations/0001_initial.sql.
- * Keep them in sync by hand for now — this project has no generated-types
- * pipeline yet (see README for how to add `supabase gen types` later).
+ * These mirror the dq_* tables in supabase/migrations/0001_draft_queue.sql
+ * — the record of what's actually deployed in the shared ReverseHolo
+ * Supabase project. Keep them in sync by hand; there's no generated-types
+ * pipeline yet.
+ *
+ * Grading-result types (GradingReport, GradingPredictions, etc.) live in
+ * lib/grading/client.ts, not here — dq_analyses only stores a pointer
+ * (report_id) into the product's ai_grading_reports table, it does not
+ * duplicate the prediction data locally.
  */
 
 export type SubmissionStatus =
   | "new"
+  | "analyzing"
   | "analyzed"
   | "drafted"
   | "posted"
@@ -15,39 +22,43 @@ export type SubmissionStatus =
 
 export type DraftStatus = "pending" | "copied" | "posted" | "rejected";
 
+export type AnalysisStatus = "processing" | "completed" | "failed";
+
 export interface Submission {
   id: string;
   reddit_url: string;
   title: string | null;
   author: string | null;
   note: string | null;
+  /** Passed through to the grading API as cardName. */
+  card_name: string | null;
+  /** Passed through to the grading API as setName. */
+  set_name: string | null;
+  /** Paths in the private dq-cards storage bucket. */
   image_paths: string[];
   status: SubmissionStatus;
+  skip_reason: string | null;
   created_at: string;
 }
 
-export interface Subgrades {
-  centering: number;
-  corners: number;
-  edges: number;
-  surface: number;
-}
-
+/**
+ * A pointer into ai_grading_reports (the product schema), not a copy of
+ * the grading result. Fetch the actual predictions with
+ * `getReport(report_id)` from lib/grading/client.ts.
+ */
 export interface CardAnalysis {
   id: string;
   submission_id: string;
-  model_version: string;
-  predicted_grade: number;
-  subgrades: Subgrades;
-  confidence: number;
-  raw_response: unknown;
-  created_at: string;
+  report_id: string;
+  status: AnalysisStatus;
+  requested_at: string;
+  completed_at: string | null;
 }
 
 export interface Draft {
   id: string;
   submission_id: string;
-  analysis_id: string;
+  analysis_id: string | null;
   body: string;
   edited_body: string | null;
   mentions_product: boolean;
@@ -58,33 +69,22 @@ export interface Draft {
 export interface PostedComment {
   id: string;
   submission_id: string;
-  draft_id: string;
+  draft_id: string | null;
   body_final: string;
   posted_at: string;
   permalink: string | null;
+  visibility_checked_at: string | null;
   still_visible: boolean | null;
 }
 
-export interface Outcome {
-  id: string;
-  submission_id: string;
-  reported_grade: number | null;
-  grading_company: string | null;
-  source_note: string | null;
-  found_at: string;
-}
-
 /**
- * Response shape from the founder's own grading model, called via
- * lib/grading/client.ts. This is the contract the /api/analyze route
- * expects back — it does not need to match card_analyses row-for-row,
- * since the API route is what maps one to the other.
+ * Subgrades as shown in GradeBadge, sourced from a live
+ * ai_grading_reports row via getReport(). Nullable because a report can
+ * still be "processing" (or "failed") when this is read.
  */
-export interface GradingResult {
-  model_version: string;
-  predicted_grade: number;
-  subgrades: Subgrades;
-  confidence: number;
-  notes?: string[];
-  raw: unknown;
+export interface Subgrades {
+  centering: number | null;
+  corners: number | null;
+  edges: number | null;
+  surface: number | null;
 }

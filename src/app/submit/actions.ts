@@ -5,16 +5,21 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 
 /**
  * Creates a submission from what the founder pasted/dropped on /submit,
- * uploading any images to the private `cards` storage bucket. This is
- * the only way rows land in `submissions` — there is no crawler, no
+ * uploading any images to the private `dq-cards` storage bucket. This is
+ * the only way rows land in dq_submissions — there is no crawler, no
  * scheduled job, nothing reading Reddit on its own. The founder found
  * the post himself and is telling the tool about it by hand.
+ *
+ * The first two images become the front and back sent to the grading
+ * model in /api/analyze — see the note on /submit's form.
  */
 export async function createSubmission(formData: FormData) {
   const redditUrl = formData.get("reddit_url")?.toString().trim();
   const title = formData.get("title")?.toString().trim() || null;
   const author = formData.get("author")?.toString().trim() || null;
   const note = formData.get("note")?.toString().trim() || null;
+  const cardName = formData.get("card_name")?.toString().trim() || null;
+  const setName = formData.get("set_name")?.toString().trim() || null;
   const files = formData
     .getAll("images")
     .filter((f): f is File => f instanceof File && f.size > 0);
@@ -26,12 +31,23 @@ export async function createSubmission(formData: FormData) {
   const supabase = createServiceRoleClient();
 
   const { data: submission, error } = await supabase
-    .from("submissions")
-    .insert({ reddit_url: redditUrl, title, author, note })
+    .from("dq_submissions")
+    .insert({
+      reddit_url: redditUrl,
+      title,
+      author,
+      note,
+      card_name: cardName,
+      set_name: setName,
+    })
     .select()
     .single();
 
   if (error || !submission) {
+    // dq_submissions has a unique constraint on reddit_url.
+    if (error?.code === "23505") {
+      throw new Error("This post has already been submitted.");
+    }
     throw new Error(error?.message ?? "Failed to create submission.");
   }
 
@@ -40,7 +56,7 @@ export async function createSubmission(formData: FormData) {
     const ext = file.name.split(".").pop() || "jpg";
     const path = `${submission.id}/${index}.${ext}`;
     const { error: uploadError } = await supabase.storage
-      .from("cards")
+      .from("dq-cards")
       .upload(path, file, { contentType: file.type || "image/jpeg" });
 
     if (uploadError) {
@@ -54,7 +70,7 @@ export async function createSubmission(formData: FormData) {
 
   if (imagePaths.length > 0) {
     await supabase
-      .from("submissions")
+      .from("dq_submissions")
       .update({ image_paths: imagePaths })
       .eq("id", submission.id);
   }

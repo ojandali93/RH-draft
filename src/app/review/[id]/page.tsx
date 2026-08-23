@@ -1,8 +1,11 @@
 import { notFound } from "next/navigation";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { getReport, type GradingReport } from "@/lib/grading/client";
 import { ReviewClient } from "./ReviewClient";
 
 export const dynamic = "force-dynamic";
+
+const SIGNED_URL_TTL_SECONDS = 300;
 
 export default async function ReviewPage({
   params,
@@ -11,7 +14,7 @@ export default async function ReviewPage({
   const supabase = createServiceRoleClient();
 
   const { data: submission } = await supabase
-    .from("submissions")
+    .from("dq_submissions")
     .select("*")
     .eq("id", id)
     .single();
@@ -21,16 +24,35 @@ export default async function ReviewPage({
   }
 
   const { data: analysis } = await supabase
-    .from("card_analyses")
+    .from("dq_analyses")
     .select("*")
     .eq("submission_id", id)
-    .order("created_at", { ascending: false })
+    .order("requested_at", { ascending: false })
     .limit(1)
     .maybeSingle();
 
+  // dq_analyses only stores a pointer (report_id) — the actual
+  // prediction lives on ai_grading_reports in the product schema. Read
+  // it live rather than caching it locally.
+  let report: GradingReport | null = null;
+  if (analysis) {
+    report = await getReport(analysis.report_id);
+
+    // Self-heal: keep dq_analyses.status in sync with the report it
+    // points to, so the queue/status badges don't go stale.
+    if (report && report.status !== analysis.status) {
+      const patch: Record<string, unknown> = { status: report.status };
+      if (report.status === "completed" || report.status === "failed") {
+        patch.completed_at = new Date().toISOString();
+      }
+      await supabase.from("dq_analyses").update(patch).eq("id", analysis.id);
+      analysis.status = report.status;
+    }
+  }
+
   const { data: draft } = analysis
     ? await supabase
-        .from("drafts")
+        .from("dq_drafts")
         .select("*")
         .eq("analysis_id", analysis.id)
         .order("created_at", { ascending: false })
@@ -38,7 +60,28 @@ export default async function ReviewPage({
         .maybeSingle()
     : { data: null };
 
+  // Private bucket — short-lived signed URLs only, never getPublicUrl.
+  // These images are other people's card photos from Reddit posts.
+  const imagePaths: string[] = submission.image_paths ?? [];
+  const imageUrls = (
+    await Promise.all(
+      imagePaths.map(async (path) => {
+        const { data, error } = await supabase.storage
+          .from("dq-cards")
+          .createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
+        if (error || !data) return null;
+        return data.signedUrl;
+      })
+    )
+  ).filter((url): url is string => Boolean(url));
+
   return (
-    <ReviewClient submission={submission} analysis={analysis} draft={draft} />
+    <ReviewClient
+      submission={submission}
+      analysis={analysis}
+      report={report}
+      draft={draft}
+      imageUrls={imageUrls}
+    />
   );
 }
