@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { formatBytes, prepareImage } from "@/lib/images/prepare";
+import { formatBytes, prepareImage, withTimeout } from "@/lib/images/prepare";
 
 export interface ImageDropzoneState {
   /** Every successfully uploaded image, in the order they were added. */
@@ -28,6 +28,8 @@ type ItemStatus = "preparing" | "queued" | "uploading" | "done" | "error";
 
 interface ImageItem {
   id: string;
+  /** Kept so Retry can redo the whole pipeline without re-picking the file. */
+  originalFile: File;
   previewUrl: string;
   originalSize: number;
   preparedSize: number | null;
@@ -35,9 +37,13 @@ interface ImageItem {
   path: string | null;
   error: string | null;
   preparedFile: File | null;
+  /** True if resizing was attempted and failed, and the original was uploaded instead. */
+  resizeFailed: boolean;
 }
 
 const MAX_CONCURRENT_UPLOADS = 3;
+/** Every per-file stage is bounded — nothing may sit "in progress" forever. */
+const UPLOAD_TIMEOUT_MS = 30000;
 
 const STATUS_LABEL: Record<ItemStatus, string> = {
   preparing: "Preparing…",
@@ -47,6 +53,19 @@ const STATUS_LABEL: Record<ItemStatus, string> = {
   error: "Error",
 };
 
+const IMAGE_EXTENSION_RE = /\.(jpe?g|png|webp|heic|heif|gif|bmp|tiff?)$/i;
+
+/**
+ * Loose enough to catch HEIC and other images the browser reports with
+ * an empty or unrecognized `type` (common on drag-and-drop from mobile
+ * file pickers) — so they still show up as a thumbnail with a clear
+ * error, rather than silently vanishing at the filter step.
+ */
+function looksLikeImage(file: File): boolean {
+  if (file.type.startsWith("image/")) return true;
+  return IMAGE_EXTENSION_RE.test(file.name);
+}
+
 /**
  * Drop target + picker for card images. Owns the whole client-side
  * pipeline: resize/compress (lib/images/prepare.ts), request a signed
@@ -55,6 +74,13 @@ const STATUS_LABEL: Record<ItemStatus, string> = {
  * server. Also owns explicit front/back selection, since positional
  * "first two images" assignment was the actual bug: a real upload was
  * nine photos where the true front/back were 8th and 4th.
+ *
+ * Invariant: no file may sit in a pending state indefinitely. Every item
+ * reaches "done" or "error" within a bounded time — prepareImage() has
+ * its own internal timeout, uploads are wrapped in one here, and each
+ * file's pipeline runs independently so one stuck file can never block
+ * the others (see addFiles: it fires each file's pipeline without
+ * awaiting the previous one).
  */
 export function ImageDropzone({
   submissionId,
@@ -88,6 +114,32 @@ export function ImageDropzone({
     };
   }, []);
 
+  async function uploadItemInner(id: string, preparedFile: File) {
+    const index = nextIndexRef.current++;
+    const res = await fetch("/api/upload-url", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ submissionId, index, contentType: preparedFile.type }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error ?? "Failed to get an upload URL.");
+    }
+    const { path, token } = (await res.json()) as { path: string; token: string };
+
+    const { error: uploadError } = await supabaseRef.current.storage
+      .from("dq-cards")
+      .uploadToSignedUrl(path, token, preparedFile);
+    if (uploadError) throw new Error(uploadError.message);
+
+    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, status: "done", path } : it)));
+
+    if (!firstUploadFiredRef.current) {
+      firstUploadFiredRef.current = true;
+      await onFirstUpload();
+    }
+  }
+
   async function uploadItem(id: string) {
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, status: "uploading" } : it)));
 
@@ -95,37 +147,13 @@ export function ImageDropzone({
     if (!item?.preparedFile) return;
 
     try {
-      const index = nextIndexRef.current++;
-      const res = await fetch("/api/upload-url", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          submissionId,
-          index,
-          contentType: item.preparedFile.type,
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ?? "Failed to get an upload URL.");
-      }
-      const { path, token } = (await res.json()) as { path: string; token: string };
-
-      const { error: uploadError } = await supabaseRef.current.storage
-        .from("dq-cards")
-        .uploadToSignedUrl(path, token, item.preparedFile);
-
-      if (uploadError) throw new Error(uploadError.message);
-
-      setItems((prev) =>
-        prev.map((it) => (it.id === id ? { ...it, status: "done", path } : it))
+      await withTimeout(
+        uploadItemInner(id, item.preparedFile),
+        UPLOAD_TIMEOUT_MS,
+        `Uploading "${item.originalFile.name}"`
       );
-
-      if (!firstUploadFiredRef.current) {
-        firstUploadFiredRef.current = true;
-        await onFirstUpload();
-      }
     } catch (err) {
+      console.error(`[ImageDropzone] upload failed for "${item.originalFile.name}":`, err);
       setItems((prev) =>
         prev.map((it) =>
           it.id === id
@@ -148,6 +176,10 @@ export function ImageDropzone({
       const id = uploadQueueRef.current.shift();
       if (!id) break;
       activeUploadsRef.current += 1;
+      // .finally() guarantees the concurrency slot is released even if
+      // uploadItem's own try/catch somehow doesn't run (it always
+      // should, but this is the backstop) — one stuck file must never
+      // permanently block the other two upload slots.
       void uploadItem(id).finally(() => {
         activeUploadsRef.current -= 1;
         pumpQueue();
@@ -155,13 +187,50 @@ export function ImageDropzone({
     }
   }
 
+  async function prepareAndEnqueue(id: string, file: File) {
+    try {
+      const result = await prepareImage(file);
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === id
+            ? {
+                ...it,
+                preparedFile: result.file,
+                preparedSize: result.file.size,
+                resizeFailed: result.resizeFailed,
+                status: "queued",
+              }
+            : it
+        )
+      );
+      uploadQueueRef.current.push(id);
+      pumpQueue();
+    } catch (err) {
+      // prepareImage() is timeout-bounded internally, so this always
+      // fires within TOTAL_TIMEOUT_MS — it never hangs silently.
+      console.error(`[ImageDropzone] failed to prepare "${file.name}":`, err);
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === id
+            ? {
+                ...it,
+                status: "error",
+                error: err instanceof Error ? err.message : "Failed to prepare image.",
+              }
+            : it
+        )
+      );
+    }
+  }
+
   async function addFiles(incoming: FileList | null) {
     if (!incoming) return;
-    const files = Array.from(incoming).filter((f) => f.type.startsWith("image/"));
+    const files = Array.from(incoming).filter(looksLikeImage);
     if (files.length === 0) return;
 
     const newItems: ImageItem[] = files.map((f) => ({
       id: crypto.randomUUID(),
+      originalFile: f,
       previewUrl: URL.createObjectURL(f),
       originalSize: f.size,
       preparedSize: null,
@@ -169,37 +238,38 @@ export function ImageDropzone({
       path: null,
       error: null,
       preparedFile: null,
+      resizeFailed: false,
     }));
     setItems((prev) => [...prev, ...newItems]);
 
-    for (const [i, file] of files.entries()) {
-      const id = newItems[i].id;
-      try {
-        const prepared = await prepareImage(file);
-        setItems((prev) =>
-          prev.map((it) =>
-            it.id === id
-              ? { ...it, preparedFile: prepared, preparedSize: prepared.size, status: "queued" }
-              : it
-          )
-        );
-        uploadQueueRef.current.push(id);
-        pumpQueue();
-      } catch (err) {
-        setItems((prev) =>
-          prev.map((it) =>
-            it.id === id
-              ? {
-                  ...it,
-                  status: "error",
-                  error: err instanceof Error ? err.message : "Failed to prepare image.",
-                }
-              : it
-          )
-        );
-      }
+    // Fire each file's pipeline independently — deliberately not
+    // awaited in sequence. A slow or stuck file must never hold up the
+    // ones after it; this is what let one bad photo hang the whole drop
+    // before.
+    for (const item of newItems) {
+      void prepareAndEnqueue(item.id, item.originalFile);
     }
   }
+
+  const retry = (id: string) => {
+    const item = itemsRef.current.find((it) => it.id === id);
+    if (!item) return;
+
+    if (item.preparedFile) {
+      // Failed during upload — the prepared file is still good, just
+      // re-enter the upload queue rather than re-compressing.
+      setItems((prev) =>
+        prev.map((it) => (it.id === id ? { ...it, status: "queued", error: null } : it))
+      );
+      uploadQueueRef.current.push(id);
+      pumpQueue();
+    } else {
+      setItems((prev) =>
+        prev.map((it) => (it.id === id ? { ...it, status: "preparing", error: null } : it))
+      );
+      void prepareAndEnqueue(id, item.originalFile);
+    }
+  };
 
   const removeAt = (id: string) => {
     setItems((prev) => {
@@ -285,7 +355,10 @@ export function ImageDropzone({
         <input
           ref={inputRef}
           type="file"
-          accept="image/jpeg,image/png,image/webp"
+          // HEIC is intentionally selectable — prepareImage() rejects it
+          // immediately with a clear, named error instead of it just
+          // being invisible in the OS file dialog.
+          accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
           multiple
           className="hidden"
           disabled={isDisabled}
@@ -333,10 +406,10 @@ export function ImageDropzone({
                 </div>
 
                 <div className="text-[11px] text-neutral-500">
-                  {item.status === "done" || item.preparedSize !== null ? (
+                  {item.preparedSize !== null ? (
                     <span>
                       {formatBytes(item.originalSize)}
-                      {item.preparedSize !== null && item.preparedSize !== item.originalSize && (
+                      {item.preparedSize !== item.originalSize && (
                         <> → {formatBytes(item.preparedSize)}</>
                       )}
                     </span>
@@ -344,6 +417,11 @@ export function ImageDropzone({
                     <span>{formatBytes(item.originalSize)}</span>
                   )}
                 </div>
+                {item.resizeFailed && (
+                  <div className="text-[11px] text-amber-600">
+                    Resize failed — uploaded at full size
+                  </div>
+                )}
                 <div
                   className={`text-[11px] ${
                     item.status === "error" ? "text-rose-600" : "text-neutral-400"
@@ -351,6 +429,15 @@ export function ImageDropzone({
                 >
                   {item.status === "error" && item.error ? item.error : STATUS_LABEL[item.status]}
                 </div>
+                {item.status === "error" && (
+                  <button
+                    type="button"
+                    onClick={() => retry(item.id)}
+                    className="self-start rounded border border-rose-300 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                  >
+                    Retry
+                  </button>
+                )}
 
                 <div className="flex gap-1">
                   <button
