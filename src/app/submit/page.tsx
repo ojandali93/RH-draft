@@ -1,38 +1,72 @@
 "use client";
 
-import { useState, useTransition } from "react";
-import { ImageDropzone } from "@/components/ImageDropzone";
-import { createSubmission } from "./actions";
+import { useCallback, useRef, useState, useTransition } from "react";
+import { ImageDropzone, type ImageDropzoneState } from "@/components/ImageDropzone";
+import { ensureSubmissionRow, finalizeSubmission } from "./actions";
+
+const EMPTY_DROPZONE_STATE: ImageDropzoneState = {
+  imagePaths: [],
+  frontPath: null,
+  backPath: null,
+  isBusy: false,
+};
 
 export default function SubmitPage() {
+  // Generated once, up front — this is the Storage path prefix images
+  // upload under from the very first drop, well before any
+  // dq_submissions row exists.
+  const [submissionId] = useState(() => crypto.randomUUID());
+
   const [redditUrl, setRedditUrl] = useState("");
   const [title, setTitle] = useState("");
   const [author, setAuthor] = useState("");
   const [cardName, setCardName] = useState("");
   const [setName, setSetName] = useState("");
   const [note, setNote] = useState("");
-  const [files, setFiles] = useState<File[]>([]);
+  const [dropzoneState, setDropzoneState] = useState<ImageDropzoneState>(EMPTY_DROPZONE_STATE);
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
+
+  // Read at upload-completion time, not closed over — avoids acting on a
+  // stale URL if the field changes mid-upload.
+  const redditUrlRef = useRef("");
+
+  const handleFirstUpload = useCallback(async () => {
+    try {
+      await ensureSubmissionRow(submissionId, redditUrlRef.current);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start the submission.");
+    }
+  }, [submissionId]);
+
+  const handleDropzoneStateChange = useCallback((state: ImageDropzoneState) => {
+    setDropzoneState(state);
+  }, []);
+
+  const needsFrontBack = !dropzoneState.frontPath || !dropzoneState.backPath;
+  const canSubmit = !isPending && !dropzoneState.isBusy && !needsFrontBack && redditUrl.trim();
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
     const formData = new FormData();
+    formData.set("id", submissionId);
     formData.set("reddit_url", redditUrl);
     formData.set("title", title);
     formData.set("author", author);
     formData.set("card_name", cardName);
     formData.set("set_name", setName);
     formData.set("note", note);
-    for (const file of files) {
-      formData.append("images", file);
+    formData.set("front_path", dropzoneState.frontPath ?? "");
+    formData.set("back_path", dropzoneState.backPath ?? "");
+    for (const path of dropzoneState.imagePaths) {
+      formData.append("image_paths", path);
     }
 
     startTransition(async () => {
       try {
-        await createSubmission(formData);
+        await finalizeSubmission(formData);
       } catch (err) {
         // NEXT_REDIRECT throws internally on success — only surface real
         // failures to the founder.
@@ -59,7 +93,10 @@ export default function SubmitPage() {
             type="url"
             required
             value={redditUrl}
-            onChange={(e) => setRedditUrl(e.target.value)}
+            onChange={(e) => {
+              setRedditUrl(e.target.value);
+              redditUrlRef.current = e.target.value;
+            }}
             placeholder="https://www.reddit.com/r/PokeGrading/comments/..."
             className="rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal focus:border-neutral-500 focus:outline-none"
           />
@@ -110,11 +147,20 @@ export default function SubmitPage() {
 
         <div className="flex flex-col gap-1 text-sm font-medium">
           Card images
-          <ImageDropzone files={files} onChange={setFiles} disabled={isPending} />
+          <ImageDropzone
+            submissionId={submissionId}
+            onFirstUpload={handleFirstUpload}
+            onStateChange={handleDropzoneStateChange}
+            disabled={isPending || !redditUrl.trim()}
+            disabledReason={
+              !redditUrl.trim() ? "Enter the Reddit URL first." : undefined
+            }
+          />
           <p className="text-xs font-normal text-neutral-400">
-            The grading model needs a front and a back — the first image
-            you add is sent as the front, the second as the back. Extra
-            images beyond that aren&rsquo;t used for grading yet.
+            Images are resized and uploaded as soon as you add them. Add as
+            many as you want, then mark which one is Front and which is
+            Back — only those two go to the grading model; the rest are
+            kept as context.
           </p>
         </div>
 
@@ -130,10 +176,18 @@ export default function SubmitPage() {
         </label>
 
         {error && <p className="text-sm text-rose-600">{error}</p>}
+        {!error && needsFrontBack && dropzoneState.imagePaths.length > 0 && (
+          <p className="text-xs text-amber-600">
+            Choose a front and back image before submitting.
+          </p>
+        )}
+        {!error && dropzoneState.isBusy && (
+          <p className="text-xs text-neutral-500">Images are still uploading…</p>
+        )}
 
         <button
           type="submit"
-          disabled={isPending}
+          disabled={!canSubmit}
           className="self-start rounded-md bg-neutral-900 px-5 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
         >
           {isPending ? "Saving…" : "Save submission"}

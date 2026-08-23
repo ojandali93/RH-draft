@@ -67,12 +67,13 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const imagePaths: string[] = submission.image_paths ?? [];
-  if (imagePaths.length < 2) {
+  const frontPath: string | null = submission.front_path;
+  const backPath: string | null = submission.back_path;
+  if (!frontPath || !backPath) {
     return NextResponse.json(
       {
         error:
-          "Grading needs a front and back image — this submission has fewer than 2.",
+          "This submission is missing a front and/or back image — choose both on /submit or /review before grading.",
       },
       { status: 400 }
     );
@@ -81,8 +82,8 @@ export async function POST(request: NextRequest) {
   let front, back;
   try {
     [front, back] = await Promise.all([
-      downloadAsBase64(supabase, imagePaths[0]),
-      downloadAsBase64(supabase, imagePaths[1]),
+      downloadAsBase64(supabase, frontPath),
+      downloadAsBase64(supabase, backPath),
     ]);
   } catch (err) {
     return NextResponse.json(

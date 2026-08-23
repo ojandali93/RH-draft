@@ -16,7 +16,7 @@ interface ReviewClientProps {
   report: GradingReport | null;
   draft: Draft | null;
   /** Short-lived signed URLs (dq-cards is private — never a public URL). */
-  imageUrls: string[];
+  images: Array<{ path: string; url: string }>;
 }
 
 const POLL_INTERVAL_MS = 5000;
@@ -26,7 +26,7 @@ export function ReviewClient({
   analysis,
   report,
   draft,
-  imageUrls,
+  images,
 }: ReviewClientProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -126,17 +126,30 @@ export function ReviewClient({
             {submission.note}
           </p>
         )}
-        {imageUrls.length > 0 && (
-          <div className="flex gap-2 pt-1">
-            {imageUrls.map((url, i) => (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                key={url}
-                src={url}
-                alt={i === 0 ? "Front" : i === 1 ? "Back" : `Image ${i + 1}`}
-                className="h-24 w-24 rounded-md border border-neutral-200 object-cover"
-              />
-            ))}
+        {images.length > 0 && (
+          <div className="flex flex-wrap gap-2 pt-1">
+            {images.map(({ path, url }, i) => {
+              const isFront = path === submission.front_path;
+              const isBack = path === submission.back_path;
+              const label = isFront ? "Front" : isBack ? "Back" : `Image ${i + 1}`;
+              return (
+                <div key={path} className="relative">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={url}
+                    alt={label}
+                    className={`h-24 w-24 rounded-md border object-cover ${
+                      isFront || isBack ? "border-neutral-900" : "border-neutral-200"
+                    }`}
+                  />
+                  {(isFront || isBack) && (
+                    <span className="absolute left-1 top-1 rounded bg-neutral-900 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-white">
+                      {label}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -149,15 +162,14 @@ export function ReviewClient({
             <GradeBadge predictedGrade={null} subgrades={null} />
             <button
               onClick={runAnalyze}
-              disabled={isPending || submission.image_paths.length < 2}
+              disabled={isPending || !submission.front_path || !submission.back_path}
               className="self-start rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
             >
               {isPending ? "Starting…" : "Run grading model"}
             </button>
-            {submission.image_paths.length < 2 && (
+            {(!submission.front_path || !submission.back_path) && (
               <p className="text-xs text-neutral-400">
-                Needs a front and back image — this submission has fewer
-                than 2.
+                No front/back image chosen for this submission yet.
               </p>
             )}
           </>

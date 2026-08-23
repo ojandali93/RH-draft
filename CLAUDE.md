@@ -60,6 +60,14 @@ Two details that will look like bugs and aren't:
   via `recordActualGrade()` — see `/outcomes`.
 - Card images live in the private `dq-cards` bucket. Never call `getPublicUrl()` on it —
   these are other people's photos from Reddit posts; use short-lived signed URLs.
+- Card images never pass through a Server Action or this app's server — a Server Action
+  body is capped locally and hard-capped (~4.5 MB) by Vercel in production regardless of
+  config, so file bytes must go browser → Supabase Storage directly
+  (`/api/upload-url` mints a signed upload URL; see "Image upload" in the README). Server
+  Actions in this flow (`ensureSubmissionRow`, `finalizeSubmission`) only ever take strings.
+- Front/back are an explicit choice (`dq_submissions.front_path`/`back_path`), not
+  positional — "first image is front, second is back" was a real bug that silently graded
+  the wrong photos. Don't reintroduce positional assignment.
 - Where an integration isn't ready, write a typed function with a `TODO` and a stub. Never
   fake data that looks real.
 

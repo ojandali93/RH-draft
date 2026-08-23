@@ -61,19 +61,21 @@ export default async function ReviewPage({
     : { data: null };
 
   // Private bucket — short-lived signed URLs only, never getPublicUrl.
-  // These images are other people's card photos from Reddit posts.
+  // These images are other people's card photos from Reddit posts. Paths
+  // are kept alongside the URLs so ReviewClient can label Front/Back by
+  // matching against front_path/back_path — not by array position.
   const imagePaths: string[] = submission.image_paths ?? [];
-  const imageUrls = (
+  const imageEntries = (
     await Promise.all(
       imagePaths.map(async (path) => {
         const { data, error } = await supabase.storage
           .from("dq-cards")
           .createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
         if (error || !data) return null;
-        return data.signedUrl;
+        return { path, url: data.signedUrl };
       })
     )
-  ).filter((url): url is string => Boolean(url));
+  ).filter((entry): entry is { path: string; url: string } => Boolean(entry));
 
   return (
     <ReviewClient
@@ -81,7 +83,7 @@ export default async function ReviewPage({
       analysis={analysis}
       report={report}
       draft={draft}
-      imageUrls={imageUrls}
+      images={imageEntries}
     />
   );
 }

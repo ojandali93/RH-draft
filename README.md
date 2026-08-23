@@ -92,8 +92,8 @@ src/
     layout.tsx               top nav (Queue / Submit / Outcomes)
     page.tsx                 redirects to /queue
     queue/page.tsx            submissions awaiting review
-    submit/page.tsx           paste a URL, drop images, optional note
-    submit/actions.ts         server action: creates the submission row + uploads images
+    submit/page.tsx           paste a URL, drop images (uploaded client-side, see "Image upload" below), pick front/back, optional note
+    submit/actions.ts         server actions: ensureSubmissionRow() (fires on first upload) + finalizeSubmission() (strings only)
     review/[id]/page.tsx      one submission: analysis (polls while processing), draft, edit, copy, mark posted
     review/[id]/actions.ts    server actions for edit/copy/posted/skip status updates
     outcomes/page.tsx         posted comments whose report has no actual grade recorded yet
@@ -101,25 +101,72 @@ src/
     api/
       analyze/route.ts        POST: kicks off grading (async — returns immediately with a reportId)
       draft/route.ts          POST: completed report -> Claude -> dq_drafts
+      upload-url/route.ts     POST: mints a signed Supabase Storage upload URL/token
   components/
-    ImageDropzone.tsx        drag/drop + picker for card images
+    ImageDropzone.tsx        drag/drop, client-side resize + direct-to-Storage upload, explicit front/back picker
     GradeBadge.tsx           predicted grade + subgrade breakdown
     DraftEditor.tsx          textarea + copy-to-clipboard (never posts)
     GuardrailBanner.tsx      today's usage vs. the limits below
   lib/
-    supabase/client.ts       browser client (anon key; RLS blocks table access)
+    supabase/client.ts       browser client (anon key; RLS blocks table access, but authorizes signed Storage uploads)
     supabase/server.ts       server client + service-role client
     grading/client.ts        ReverseHolo's own grading API — auth, async analyze, report reads, outcome writes
     drafting/prompt.ts       the comment-writing policy given to Claude
     drafting/generate.ts     the Claude call
     guardrails.ts            calls dq_usage_today() rather than counting in TypeScript
+    images/prepare.ts        browser-side resize/compress before upload (EXIF-safe)
     reddit/client.ts         READ-ONLY Reddit client — not wired into the app yet
     reddit/extract.ts        image URL extraction from Reddit post JSON
     reddit/extract.test.ts   fixtures covering all five image-post shapes
   types/index.ts
 supabase/
-  migrations/0001_draft_queue.sql   record of the deployed schema — do not edit or re-run casually
+  migrations/0001_draft_queue.sql          record of the deployed schema — do not edit or re-run casually
+  migrations/0002_front_back_selection.sql  adds dq_submissions.front_path / back_path
 ```
+
+## Image upload
+
+Card photos never pass through a Server Action or this app's own server —
+only through the browser straight to Supabase Storage. A Server Action's
+request body is capped (locally by config, and by a hard ~4.5 MB limit on
+Vercel in production regardless of config), so posting file bytes through
+one works locally and breaks on deploy the moment someone drops a real
+photo in.
+
+The flow, all client-side except the one signed-URL request:
+
+1. `prepareImage()` (`lib/images/prepare.ts`) resizes to a 2000px longest
+   edge and re-encodes as JPEG at quality 0.85 — phone photos are commonly
+   4000x3000 and 3-5 MB, and every byte downstream gets paid for three
+   times (upload, +33% for base64, then the POST to the grading API), so
+   shrinking here is the only place it's free. Uses
+   `createImageBitmap(file, { imageOrientation: "from-image" })`, which
+   bakes in EXIF rotation — skip that option and every iPhone portrait
+   shot arrives sideways, with the grading model reading the wrong edges
+   as top and bottom.
+2. `ImageDropzone` requests a signed upload URL from `/api/upload-url`
+   (which uses the service role key server-side — that key never reaches
+   the browser) and `uploadToSignedUrl()`s the prepared file straight into
+   `dq-cards`. Up to 3 uploads run concurrently.
+3. The moment the *first* upload finishes, `ensureSubmissionRow()` creates
+   a minimal `dq_submissions` row (`status: 'new'`) — before that, images
+   would be landing in Storage with no database row pointing at them, so
+   an abandoned page would leave orphaned objects. A partial row is easy
+   to spot and delete later; an orphaned Storage object is not.
+4. Saving the form calls `finalizeSubmission()` with the Reddit URL, note,
+   and the list of already-uploaded paths — strings only, so the request
+   body stays a few hundred bytes no matter how many photos were added.
+
+**Front and back are chosen explicitly, not positionally.** Each thumbnail
+gets its own Front/Back control; only those two images are sent to the
+grading model (`dq_submissions.front_path` / `back_path`), and Submit stays
+disabled until both are picked. Positional assignment ("first image is
+front, second is back") turned out to be wrong in practice — a real upload
+was nine photos where the true front/back were 8th and 4th, silently
+sending two corner close-ups to the grading API for a confident, meaningless
+grade. The picker defaults to the first two uploaded images so the common
+case stays fast, but the choice is visible and overridable rather than
+invisible and assumed.
 
 ## How grading actually runs
 
@@ -132,8 +179,8 @@ ever be wrong about.
 
 The flow:
 
-1. `/api/analyze` downloads the submission's first two images from
-   `dq-cards`, calls `startAnalysis()`, and immediately stores
+1. `/api/analyze` downloads `dq_submissions.front_path` and `back_path`
+   from `dq-cards`, calls `startAnalysis()`, and immediately stores
    `{ report_id, status: "processing" }` in `dq_analyses`. It does **not**
    wait for grading to finish — Gemini takes 30–120 seconds, and awaiting
    that inside a serverless handler risks a timeout.
@@ -144,10 +191,6 @@ The flow:
    facts (`toDraftFacts()`), and asks Claude to write a reply grounded in
    exactly those facts — nothing invented beyond what the model actually
    said.
-
-The first two images added on `/submit` are sent as front/back — there's a
-note on the form about this; extra images beyond the first two aren't sent
-to the grading model yet.
 
 ## Guardrails
 
@@ -169,19 +212,21 @@ API call, because there's no Reddit API call to block:
 Card images live in **`dq-cards`**, a private Supabase Storage bucket —
 these are other people's photos pulled from Reddit posts, and publishing
 them would break the read-only commitment made in the Reddit API
-application. Nothing in this app calls `getPublicUrl()` on it. Where an
-image needs to be shown (e.g. the thumbnails on `/review/[id]`), the server
-generates a short-lived signed URL (`createSignedUrl`, 5-minute TTL) instead.
+application. Nothing in this app calls `getPublicUrl()` on it — uploads use
+short-lived signed *upload* URLs (`createSignedUploadUrl`, see "Image
+upload" above) and reads use short-lived signed *download* URLs
+(`createSignedUrl`, 5-minute TTL, e.g. the thumbnails on `/review/[id]`).
 
 ## Database
 
-See `supabase/migrations/0001_draft_queue.sql` for the full deployed schema:
-`dq_submissions`, `dq_analyses`, `dq_drafts`, `dq_posted_comments`, the
-`dq_usage_today()` guardrail function, and the private `dq-cards` bucket.
-This file is a **record of what's already applied to the shared ReverseHolo
-Supabase project** — don't edit it or re-run it as part of normal
-development; if the schema needs to change, that happens as a new migration
-reviewed the same way the original was.
+See `supabase/migrations/` for the full deployed schema: `0001_draft_queue.sql`
+(`dq_submissions`, `dq_analyses`, `dq_drafts`, `dq_posted_comments`, the
+`dq_usage_today()` guardrail function, and the private `dq-cards` bucket) and
+`0002_front_back_selection.sql` (`dq_submissions.front_path` / `back_path`).
+These files are a **record of what's already applied to the shared
+ReverseHolo Supabase project** — don't edit them or re-run them as part of
+normal development; if the schema needs to change, that happens as a new
+migration reviewed the same way the originals were.
 
 There is deliberately no local outcomes table. Actual grades are recorded
 straight onto `ai_grading_reports` (`actual_grade`, `actual_company`,
@@ -207,9 +252,12 @@ see `/outcomes`.
    | `ANTHROPIC_API_KEY` | Used by `lib/drafting/generate.ts` |
    | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` / `REDDIT_USER_AGENT` | Pending Data API approval — unused today, see above |
 
-3. The migration is already applied to the shared project — you shouldn't
-   need to run it. If you're bootstrapping a fresh environment, run
-   `supabase/migrations/0001_draft_queue.sql` once against it.
+3. `0001_draft_queue.sql` is already applied to the shared project.
+   **`0002_front_back_selection.sql` needs to be run once** (Supabase
+   dashboard -> SQL Editor -> paste and run) before front/back selection on
+   `/submit` will work — it just adds two nullable columns, safe to run
+   even if you're not sure whether it's applied yet. If you're
+   bootstrapping a fresh environment, run both, in order.
 4. `npm run dev` — app runs at `http://localhost:3000`.
 
 ## Testing
@@ -233,7 +281,3 @@ recursion safety, text-only posts) and `src/lib/reddit/client.test.ts`
   includes a cookie-aware `createServerSupabaseClient()` for when a real
   session is added later; today every route uses the service-role client
   directly.
-- Front/back image assignment on `/submit` is positional (first image =
-  front, second = back) rather than an explicit picker — fine for one
-  person uploading two photos at a time, but the first thing to improve if
-  that stops being true.

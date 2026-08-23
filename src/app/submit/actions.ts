@@ -4,76 +4,98 @@ import { redirect } from "next/navigation";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 
 /**
- * Creates a submission from what the founder pasted/dropped on /submit,
- * uploading any images to the private `dq-cards` storage bucket. This is
- * the only way rows land in dq_submissions — there is no crawler, no
- * scheduled job, nothing reading Reddit on its own. The founder found
- * the post himself and is telling the tool about it by hand.
+ * Creates the minimal dq_submissions row the moment the FIRST image
+ * finishes uploading to Storage — not when the form is finally saved.
  *
- * The first two images become the front and back sent to the grading
- * model in /api/analyze — see the note on /submit's form.
+ * Images now land in the private dq-cards bucket straight from the
+ * browser (see ImageDropzone / /api/upload-url), which happens before
+ * any row exists. If the founder abandons the page mid-upload, those
+ * objects would otherwise be orphaned with nothing pointing at them. A
+ * partial dq_submissions row is easy to spot and delete later; an
+ * orphaned Storage object is not.
+ *
+ * `id` is generated client-side (crypto.randomUUID()) before the first
+ * upload even starts, so the Storage path prefix and this row agree.
+ * Idempotent — safe if called more than once for the same id.
  */
-export async function createSubmission(formData: FormData) {
+export async function ensureSubmissionRow(id: string, redditUrl: string) {
+  const url = redditUrl.trim();
+  if (!url) {
+    throw new Error("Enter the Reddit URL before adding images.");
+  }
+
+  const supabase = createServiceRoleClient();
+
+  const { error } = await supabase
+    .from("dq_submissions")
+    .upsert({ id, reddit_url: url, status: "new" }, { onConflict: "id", ignoreDuplicates: true });
+
+  if (error) {
+    // dq_submissions has a unique constraint on reddit_url — this only
+    // fires for a genuinely different submission already using this URL,
+    // since ON CONFLICT (id) DO NOTHING absorbs a repeat call for the
+    // same id.
+    if (error.code === "23505") {
+      throw new Error("This post has already been submitted.");
+    }
+    throw new Error(error.message);
+  }
+}
+
+/**
+ * Finishes a submission once the founder hits Save. All the image bytes
+ * are already in Storage by this point (see ensureSubmissionRow above) —
+ * this only ever sends strings, so the request body stays a few hundred
+ * bytes regardless of how many photos were uploaded or how large they
+ * were before compression.
+ */
+export async function finalizeSubmission(formData: FormData) {
+  const id = formData.get("id")?.toString();
   const redditUrl = formData.get("reddit_url")?.toString().trim();
   const title = formData.get("title")?.toString().trim() || null;
   const author = formData.get("author")?.toString().trim() || null;
   const note = formData.get("note")?.toString().trim() || null;
   const cardName = formData.get("card_name")?.toString().trim() || null;
   const setName = formData.get("set_name")?.toString().trim() || null;
-  const files = formData
-    .getAll("images")
-    .filter((f): f is File => f instanceof File && f.size > 0);
+  const frontPath = formData.get("front_path")?.toString() || null;
+  const backPath = formData.get("back_path")?.toString() || null;
+  const imagePaths = formData.getAll("image_paths").map((v) => v.toString());
 
+  if (!id) {
+    throw new Error("Missing submission id.");
+  }
   if (!redditUrl) {
     throw new Error("Reddit URL is required.");
+  }
+  if (!frontPath || !backPath) {
+    throw new Error("Choose a front and back image before submitting.");
   }
 
   const supabase = createServiceRoleClient();
 
-  const { data: submission, error } = await supabase
-    .from("dq_submissions")
-    .insert({
+  const { error } = await supabase.from("dq_submissions").upsert(
+    {
+      id,
       reddit_url: redditUrl,
       title,
       author,
       note,
       card_name: cardName,
       set_name: setName,
-    })
-    .select()
-    .single();
+      image_paths: imagePaths,
+      front_path: frontPath,
+      back_path: backPath,
+      status: "new",
+    },
+    { onConflict: "id" }
+  );
 
-  if (error || !submission) {
-    // dq_submissions has a unique constraint on reddit_url.
-    if (error?.code === "23505") {
+  if (error) {
+    if (error.code === "23505") {
       throw new Error("This post has already been submitted.");
     }
-    throw new Error(error?.message ?? "Failed to create submission.");
+    throw new Error(error.message);
   }
 
-  const imagePaths: string[] = [];
-  for (const [index, file] of files.entries()) {
-    const ext = file.name.split(".").pop() || "jpg";
-    const path = `${submission.id}/${index}.${ext}`;
-    const { error: uploadError } = await supabase.storage
-      .from("dq-cards")
-      .upload(path, file, { contentType: file.type || "image/jpeg" });
-
-    if (uploadError) {
-      // Don't fail the whole submission over one bad image upload — the
-      // founder can re-add images from /review.
-      console.error("[submit] image upload failed:", uploadError.message);
-      continue;
-    }
-    imagePaths.push(path);
-  }
-
-  if (imagePaths.length > 0) {
-    await supabase
-      .from("dq_submissions")
-      .update({ image_paths: imagePaths })
-      .eq("id", submission.id);
-  }
-
-  redirect(`/review/${submission.id}`);
+  redirect(`/review/${id}`);
 }

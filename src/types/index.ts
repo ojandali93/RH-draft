@@ -2,9 +2,9 @@
  * Shared domain types for reverseholo-draft-queue.
  *
  * These mirror the dq_* tables in supabase/migrations/0001_draft_queue.sql
- * — the record of what's actually deployed in the shared ReverseHolo
- * Supabase project. Keep them in sync by hand; there's no generated-types
- * pipeline yet.
+ * and 0002_front_back_selection.sql — the record of what's actually
+ * deployed in the shared ReverseHolo Supabase project. Keep them in sync
+ * by hand; there's no generated-types pipeline yet.
  *
  * Grading-result types (GradingReport, GradingPredictions, etc.) live in
  * lib/grading/client.ts, not here — dq_analyses only stores a pointer
@@ -34,8 +34,14 @@ export interface Submission {
   card_name: string | null;
   /** Passed through to the grading API as setName. */
   set_name: string | null;
-  /** Paths in the private dq-cards storage bucket. */
+  /** Every uploaded image's path in the private dq-cards storage bucket. */
   image_paths: string[];
+  /**
+   * Explicitly chosen — not positional. Both must be set before grading
+   * can run; see /submit's front/back picker in ImageDropzone.
+   */
+  front_path: string | null;
+  back_path: string | null;
   status: SubmissionStatus;
   skip_reason: string | null;
   created_at: string;
