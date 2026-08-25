@@ -1,4 +1,6 @@
 import type { Subgrades } from "@/types";
+import { gradeBand, GRADE_BAND_CLASSES, GRADE_BAND_LABEL } from "@/lib/gradeBand";
+import { SubgradeBar } from "@/components/SubgradeBar";
 
 interface GradeBadgeProps {
   predictedGrade: number | null;
@@ -13,56 +15,53 @@ const SUBGRADE_LABELS: Array<{ key: keyof Subgrades; label: string }> = [
   { key: "surface", label: "Surface" },
 ];
 
-function gradeColor(grade: number): string {
-  if (grade >= 9) return "bg-emerald-100 text-emerald-800 border-emerald-300";
-  if (grade >= 7) return "bg-amber-100 text-amber-800 border-amber-300";
-  return "bg-rose-100 text-rose-800 border-rose-300";
-}
-
-export function GradeBadge({
-  predictedGrade,
-  subgrades,
-  confidence,
-}: GradeBadgeProps) {
+/**
+ * The hero element of the review screen — modeled on a graded-card slab:
+ * a brand label, one large mono numeral, and a band color that reads the
+ * verdict before the digits are even parsed.
+ */
+export function GradeBadge({ predictedGrade, subgrades, confidence }: GradeBadgeProps) {
   if (predictedGrade === null) {
     return (
-      <span className="inline-flex items-center rounded-full border border-dashed border-neutral-300 px-3 py-1 text-sm text-neutral-500">
+      <div className="flex items-center gap-3 rounded-lg border border-dashed border-line px-4 py-3 text-sm text-ink-muted">
         Not analyzed yet
-      </span>
+      </div>
     );
   }
 
+  const band = gradeBand(predictedGrade);
+  const classes = GRADE_BAND_CLASSES[band];
+
   return (
-    <div className="inline-flex flex-col gap-2">
-      <div className="flex items-center gap-2">
-        <span
-          className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-semibold ${gradeColor(
-            predictedGrade
-          )}`}
-        >
-          Predicted {predictedGrade.toFixed(1)}
+    <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+      <div
+        className={`flex flex-col items-center gap-1 rounded-xl border-2 px-6 py-4 ${classes.border} ${classes.bg}`}
+      >
+        <span className="text-[10px] font-semibold tracking-[0.2em] text-ink-muted uppercase">
+          ReverseHolo AI
         </span>
+        <span className={`tnum text-5xl leading-none font-bold ${classes.text}`}>
+          {predictedGrade.toFixed(1)}
+        </span>
+        <span className={`text-xs font-semibold tracking-wide uppercase ${classes.text}`}>
+          {GRADE_BAND_LABEL[band]}
+        </span>
+      </div>
+
+      <div className="flex flex-1 flex-col gap-2">
+        {subgrades && (
+          <div className="flex flex-col gap-1.5">
+            {SUBGRADE_LABELS.map(({ key, label }) => (
+              <SubgradeBar key={key} label={label} value={subgrades[key]} />
+            ))}
+          </div>
+        )}
         {typeof confidence === "number" && (
-          // ai_grading_reports.confidence's scale isn't documented in the
-          // grading client's types — shown raw rather than guessing it's a
-          // 0-1 ratio and multiplying into a wrong-looking percentage.
-          <span className="text-xs text-neutral-500">
-            confidence {confidence.toFixed(2)}
+          <span className="text-xs text-ink-muted">
+            Model confidence <span className="tnum font-medium text-ink">{confidence.toFixed(2)}</span>
           </span>
         )}
       </div>
-      {subgrades && (
-        <dl className="grid grid-cols-4 gap-2 text-xs">
-          {SUBGRADE_LABELS.map(({ key, label }) => (
-            <div key={key} className="flex flex-col items-center gap-0.5">
-              <dt className="text-neutral-500">{label}</dt>
-              <dd className="font-medium text-neutral-900">
-                {subgrades[key]?.toFixed?.(1) ?? "—"}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
     </div>
   );
 }

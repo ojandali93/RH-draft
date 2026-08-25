@@ -74,6 +74,23 @@ export interface AnalyzeInput {
   setName?: string;
 }
 
+/**
+ * Thrown for any non-OK response from the grading API, carrying the real
+ * HTTP status so callers (route handlers) can distinguish "the grading
+ * API's writeLimiter kicked in" (429 — expected under load, 200
+ * requests/15min) from an actual failure, and surface each with its own
+ * clear message instead of a generic "request failed."
+ */
+export class GradingApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "GradingApiError";
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Token management                                                    */
 /* ------------------------------------------------------------------ */
@@ -158,15 +175,27 @@ async function api<T>(
 
   if (res.status === 403) {
     const body = await res.text();
-    throw new Error(
+    throw new GradingApiError(
+      403,
       `Grading API refused (403): ${body}\n` +
         `The service user likely lacks the 'ai_grading' feature. It needs an ` +
         `active 'collector' or 'pro' subscription row — see the setup notes.`,
     );
   }
 
+  if (res.status === 429) {
+    // writeLimiter: 200 requests / 15 minutes. Expected under real usage,
+    // not a bug — give callers a message worth showing as-is rather than
+    // a generic "request failed."
+    throw new GradingApiError(
+      429,
+      "The grading API's rate limit was hit (200 requests / 15 minutes). Wait a few minutes and try again.",
+    );
+  }
+
   if (!res.ok) {
-    throw new Error(
+    throw new GradingApiError(
+      res.status,
       `Grading API ${path} failed (${res.status}): ${await res.text()}`,
     );
   }

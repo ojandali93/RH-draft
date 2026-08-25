@@ -88,29 +88,42 @@ how it handles Reddit's various image-post shapes.
 
 ```
 src/
+  middleware.ts               auth gate — every route/API except /login, /auth/callback, /api/health
   app/
-    layout.tsx               top nav (Queue / Submit / Outcomes)
-    page.tsx                 redirects to /queue
-    queue/page.tsx            submissions awaiting review
-    submit/page.tsx           paste a URL, drop images (uploaded client-side, see "Image upload" below), pick front/back, optional note
-    submit/actions.ts         server actions: ensureSubmissionRow() (fires on first upload) + finalizeSubmission() (strings only)
-    review/[id]/page.tsx      one submission: analysis (polls while processing), draft, edit, copy, mark posted
-    review/[id]/actions.ts    server actions for edit/copy/posted/skip status updates
-    outcomes/page.tsx         posted comments whose report has no actual grade recorded yet
-    outcomes/actions.ts       server action: records the actual grade via recordActualGrade()
+    layout.tsx                 shell; nav chrome lives in components/NavHeader.tsx
+    page.tsx                   redirects to /queue
+    login/page.tsx             single-address magic-link sign-in
+    login/actions.ts           sendMagicLink() — checks ALLOWED_EMAIL, never signs up a new user
+    auth/callback/route.ts      exchanges the magic-link code for a session
+    queue/page.tsx              submissions awaiting review
+    submit/page.tsx             paste a URL, drop images (uploaded client-side, see "Image upload" below), pick front/back, optional note
+    submit/actions.ts           server actions: ensureSubmissionRow() (fires on first upload) + finalizeSubmission() (strings only)
+    review/[id]/page.tsx        one submission: analysis (polls while processing), draft, edit, copy, mark posted
+    review/[id]/ReviewClient.tsx  progress state, stranded-analysis retry, image zoom, backoff polling
+    review/[id]/actions.ts      server actions for edit/copy/posted/skip status updates
+    outcomes/page.tsx           posted comments whose report has no actual grade recorded yet
+    outcomes/actions.ts         server action: records the actual grade via recordActualGrade()
+    error.tsx                   app-wide fallback for anything that throws outside a route handler
     api/
-      analyze/route.ts        POST: kicks off grading (async — returns immediately with a reportId)
-      draft/route.ts          POST: completed report -> Claude -> dq_drafts
-      upload-url/route.ts     POST: mints a signed Supabase Storage upload URL/token
+      health/route.ts           GET: verifies Supabase connectivity — the one unauthenticated route
+      analyze/route.ts          POST: kicks off grading (async — returns immediately with a reportId)
+      draft/route.ts            POST: completed report -> Claude -> dq_drafts
+      upload-url/route.ts       POST: mints a signed Supabase Storage upload URL/token
   components/
-    ImageDropzone.tsx        drag/drop, client-side resize + direct-to-Storage upload, explicit front/back picker
-    GradeBadge.tsx           predicted grade + subgrade breakdown
-    DraftEditor.tsx          textarea + copy-to-clipboard (never posts)
-    GuardrailBanner.tsx      today's usage vs. the limits below
+    NavHeader.tsx             top nav (Queue / Submit / Outcomes), hidden on /login
+    ImageDropzone.tsx         drag/drop, client-side resize + direct-to-Storage upload, explicit front/back picker
+    GradeBadge.tsx            predicted grade + subgrade bars, colored by grade band
+    SubgradeBar.tsx           one labelled meter (centering/corners/edges/surface)
+    StatusPill.tsx            the one status-pill shape, semantic color, used everywhere
+    Age.tsx                   live "how long ago" counter for the queue grid
+    DraftEditor.tsx           textarea + copy-to-clipboard (never posts)
+    GuardrailBanner.tsx       today's usage vs. the limits below — quiet until near a limit
   lib/
     supabase/client.ts       browser client (anon key; RLS blocks table access, but authorizes signed Storage uploads)
     supabase/server.ts       server client + service-role client
-    grading/client.ts        ReverseHolo's own grading API — auth, async analyze, report reads, outcome writes
+    grading/client.ts        ReverseHolo's own grading API — auth, async analyze, report reads, outcome writes, GradingApiError (carries the real HTTP status, incl. 429)
+    apiError.ts              shared { error, detail? } response + server-side logging for every /api/* route
+    gradeBand.ts             grade -> gem/strong/fair/weak, shared by GradeBadge and SubgradeBar
     drafting/prompt.ts       the comment-writing policy given to Claude
     drafting/generate.ts     the Claude call
     guardrails.ts            calls dq_usage_today() rather than counting in TypeScript
@@ -250,6 +263,7 @@ see `/outcomes`.
    | `GRADING_API_URL` | ReverseHolo backend, including `/api/v1` |
    | `RH_SERVICE_EMAIL` / `RH_SERVICE_PASSWORD` | A dedicated service user in Supabase Auth. There is no API-key path — the app signs in as this user. It needs an active subscription row granting the `ai_grading` feature (see migration section 5) — **not** `admin`. |
    | `ANTHROPIC_API_KEY` | Used by `lib/drafting/generate.ts` |
+   | `ALLOWED_EMAIL` | The one address allowed to sign in on `/login` (see "Authentication" below) |
    | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` / `REDDIT_USER_AGENT` | Pending Data API approval — unused today, see above |
 
 3. `0001_draft_queue.sql` is already applied to the shared project.
@@ -272,12 +286,91 @@ ordering, invalid gallery items, direct-vs-preview dedupe, crosspost
 recursion safety, text-only posts) and `src/lib/reddit/client.test.ts`
 (app-only auth, `raw_json=1` on every request, token caching).
 
+## Authentication
+
+Once this is deployed anywhere off localhost, the hostname alone would
+otherwise be enough to reach the grading API, spend the Anthropic key, and
+read every submission — there's no other gate. `src/middleware.ts` protects
+every route and every `/api/*` handler except `/api/health` (Render's health
+check carries no session) and the sign-in flow itself (`/login`,
+`/auth/callback`); an unauthenticated request gets redirected to `/login`
+(or a `401 { error }` for an API call), never data.
+
+Sign-in is a magic link, not a password — there's nothing to set, forget, or
+reset, and it keeps this a single-user tool rather than the start of a real
+account system:
+
+1. `/login` posts to `sendMagicLink()` (`src/app/login/actions.ts`), which
+   rejects any address that doesn't case-insensitively match `ALLOWED_EMAIL`
+   **before** ever calling Supabase — no other address is ever emailed
+   anything by this app.
+2. It then calls `supabase.auth.signInWithOtp()` with `shouldCreateUser:
+   false`. That means the one Auth user has to already exist — create it
+   once, by hand, in the Supabase dashboard (Authentication → Users → Add
+   user) with exactly the `ALLOWED_EMAIL` address, the same way the
+   `RH_SERVICE_EMAIL` service user is created. This app can never sign up a
+   new user.
+3. `/auth/callback` exchanges the emailed code for a session. `middleware.ts`
+   then re-checks the signed-in user's email against `ALLOWED_EMAIL` on
+   **every** request, regardless of how the session was established — so a
+   stale or unexpected session for some other Auth user in the same project
+   (e.g. the service user) is still refused.
+
+`ALLOWED_EMAIL` is a different address from `RH_SERVICE_EMAIL` /
+`RH_SERVICE_PASSWORD` on purpose: the service user authenticates *this app*
+to the grading API; `ALLOWED_EMAIL` authenticates *a person* to this app.
+
+## Reliability
+
+- **Stranded analyses.** `POST /grading/ai-analyze` replies immediately and
+  grades in a background job on the ReverseHolo backend. If that instance
+  restarts mid-analysis, nothing is ever written past `processing` — there's
+  no error to catch, just silence. `src/app/review/[id]/page.tsx` treats any
+  `dq_analyses` row still `processing` more than 5 minutes after
+  `requested_at` as stranded: the review screen shows it as failed, with a
+  Retry that starts a **fresh** analysis (`POST /api/analyze` again — a new
+  row, a new report). The original row is never deleted.
+- **Polling.** `ReviewClient` polls every 3s for the first 30s, then backs
+  off to every 10s, and stops entirely at the 5-minute mark rather than
+  polling forever in an abandoned background tab — the server-side stranded
+  check above takes over on the next real page load.
+- **Errors.** Every `/api/*` route responds with `{ error, detail? }` via
+  `src/lib/apiError.ts`, which also logs server-side with the route and
+  whatever id (submission/analysis/report) it was handling — no bare 500s
+  with nothing in the response or the log.
+- **Rate limits.** The grading API's `writeLimiter` allows 200 requests per
+  15 minutes. `GradingApiError` (`lib/grading/client.ts`) carries the real
+  upstream status, so a 429 reaches the review screen as "the grading API's
+  rate limit was hit, wait a few minutes" — not a generic failure.
+
+## Deploying to Render
+
+`render.yaml` defines one Node web service: `npm ci && npm run build` to
+build, `npm run start` to run, health-checked at `/api/health` (which
+verifies Supabase connectivity, not just process liveness). Node version is
+pinned via `.node-version` / the `engines.node` field in `package.json`.
+
+1. **Run the migrations first**, against the shared ReverseHolo Supabase
+   project, if they haven't been already — see "Database" below.
+   `0002_front_back_selection.sql` in particular; the app won't work
+   without it.
+2. **Create the two Supabase Auth users by hand**, if they don't exist yet:
+   the grading service user (`RH_SERVICE_EMAIL` / `RH_SERVICE_PASSWORD`,
+   granted the `ai_grading` feature — see migration section 5) and the
+   founder's own sign-in user (exactly `ALLOWED_EMAIL`, no password needed
+   since sign-in is magic-link only).
+3. **New Blueprint** in the Render dashboard, pointing at this repo —
+   Render reads `render.yaml` and creates the web service.
+4. **Set every env var** the blueprint lists (`sync: false` means Render
+   expects you to fill it in, not that it has a default):
+   `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`,
+   `SUPABASE_SERVICE_ROLE_KEY`, `GRADING_API_URL`, `RH_SERVICE_EMAIL`,
+   `RH_SERVICE_PASSWORD`, `ANTHROPIC_API_KEY`, `ALLOWED_EMAIL`.
+5. **Deploy.** Confirm `/api/health` returns `{ "status": "ok" }`, then load
+   the root URL — it should redirect to `/login`, not show data.
+
 ## What's stubbed
 
 - **`src/lib/reddit/client.ts` and `src/lib/reddit/extract.ts`** — fully
   implemented and tested, but **not imported anywhere in the app**. Pending
   Reddit Data API access; see "Reddit interaction" above.
-- Auth: this is a single-user tool with no login flow yet. `lib/supabase/server.ts`
-  includes a cookie-aware `createServerSupabaseClient()` for when a real
-  session is added later; today every route uses the service-role client
-  directly.

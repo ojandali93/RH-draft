@@ -7,6 +7,18 @@ export const dynamic = "force-dynamic";
 
 const SIGNED_URL_TTL_SECONDS = 300;
 
+/**
+ * `POST /grading/ai-analyze` on the ReverseHolo backend replies
+ * immediately and runs the model in a background job (setImmediate) on
+ * that instance. If that instance restarts mid-analysis, nothing ever
+ * writes a final status — the row sits at "processing" forever with
+ * nothing downstream to catch it. Rather than let the review screen poll
+ * indefinitely, anything still "processing" past this point is treated
+ * as stranded: shown as failed, with a Retry that starts a fresh
+ * analysis. The original row is never deleted — it's just superseded.
+ */
+const STRANDED_AFTER_MS = 5 * 60 * 1000;
+
 export default async function ReviewPage({
   params,
 }: PageProps<"/review/[id]">) {
@@ -50,6 +62,15 @@ export default async function ReviewPage({
     }
   }
 
+  // Neither the report nor the local pointer will ever self-heal out of
+  // "processing" if the backend instance that was running the job died —
+  // there's nothing left to write the terminal status. Age it out instead
+  // of polling forever.
+  const isStranded =
+    Boolean(analysis) &&
+    analysis!.status === "processing" &&
+    Date.now() - new Date(analysis!.requested_at).getTime() > STRANDED_AFTER_MS;
+
   const { data: draft } = analysis
     ? await supabase
         .from("dq_drafts")
@@ -84,6 +105,7 @@ export default async function ReviewPage({
       report={report}
       draft={draft}
       images={imageEntries}
+      isStranded={isStranded}
     />
   );
 }

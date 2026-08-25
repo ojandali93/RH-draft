@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { apiError } from "@/lib/apiError";
 
 const EXT_BY_CONTENT_TYPE: Record<string, string> = {
   "image/jpeg": "jpg",
@@ -28,18 +29,14 @@ export async function POST(request: NextRequest) {
   const contentType = body?.contentType;
 
   if (typeof submissionId !== "string" || !submissionId) {
-    return NextResponse.json(
-      { error: "submissionId is required." },
-      { status: 400 }
-    );
+    return apiError(400, "submissionId is required.", { context: "POST /api/upload-url" });
   }
 
   const ext = typeof contentType === "string" ? EXT_BY_CONTENT_TYPE[contentType] : undefined;
   if (!ext) {
-    return NextResponse.json(
-      { error: "contentType must be image/jpeg, image/png, or image/webp." },
-      { status: 400 }
-    );
+    return apiError(400, "contentType must be image/jpeg, image/png, or image/webp.", {
+      context: `POST /api/upload-url submission=${submissionId}`,
+    });
   }
 
   const safeIndex = typeof index === "number" && Number.isFinite(index) ? index : 0;
@@ -51,10 +48,10 @@ export async function POST(request: NextRequest) {
     .createSignedUploadUrl(path);
 
   if (error || !data) {
-    return NextResponse.json(
-      { error: error?.message ?? "Failed to create an upload URL." },
-      { status: 500 }
-    );
+    return apiError(500, error?.message ?? "Failed to create an upload URL.", {
+      context: `POST /api/upload-url submission=${submissionId} path=${path}`,
+      cause: error,
+    });
   }
 
   return NextResponse.json({

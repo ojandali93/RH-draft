@@ -1,0 +1,37 @@
+# Render Blueprint — see README "Deploying to Render" for the full setup
+# checklist (Supabase migration order, service-user provisioning, the one
+# Auth user this app allows).
+services:
+  - type: web
+    name: reverseholo-draft-queue
+    env: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.11.0
+      # Every value below is a secret or deployment-specific — set in the
+      # Render dashboard, never committed. `sync: false` just tells Render
+      # not to expect a value in this file.
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        sync: false
+      - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GRADING_API_URL
+        sync: false
+      - key: RH_SERVICE_EMAIL
+        sync: false
+      - key: RH_SERVICE_PASSWORD
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      # Single-address allowlist for this app's own sign-in (see
+      # middleware.ts / src/app/login) — separate from RH_SERVICE_EMAIL,
+      # which authenticates this app *to the grading API*, not a person
+      # to this app.
+      - key: ALLOWED_EMAIL
+        sync: false

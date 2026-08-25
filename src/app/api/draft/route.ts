@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getReport, toDraftFacts } from "@/lib/grading/client";
 import { generateDraft } from "@/lib/drafting/generate";
+import { apiError, apiErrorFromCaught } from "@/lib/apiError";
 
 /**
  * POST /api/draft
@@ -21,10 +22,7 @@ export async function POST(request: NextRequest) {
   const analysisId = body?.analysisId;
 
   if (typeof analysisId !== "string") {
-    return NextResponse.json(
-      { error: "analysisId is required." },
-      { status: 400 }
-    );
+    return apiError(400, "analysisId is required.", { context: "POST /api/draft" });
   }
 
   const supabase = createServiceRoleClient();
@@ -36,19 +34,28 @@ export async function POST(request: NextRequest) {
     .single();
 
   if (analysisError || !analysis) {
-    return NextResponse.json({ error: "Analysis not found." }, { status: 404 });
+    return apiError(404, "Analysis not found.", {
+      context: `POST /api/draft analysis=${analysisId}`,
+      cause: analysisError,
+    });
   }
 
-  const report = await getReport(analysis.report_id);
+  let report;
+  try {
+    report = await getReport(analysis.report_id);
+  } catch (err) {
+    return apiErrorFromCaught(err, `POST /api/draft analysis=${analysisId} (getReport)`);
+  }
 
   if (!report) {
-    return NextResponse.json({ error: "Report not found." }, { status: 404 });
+    return apiError(404, "Report not found.", {
+      context: `POST /api/draft analysis=${analysisId} report=${analysis.report_id}`,
+    });
   }
   if (report.status !== "completed") {
-    return NextResponse.json(
-      { error: `Report is not ready yet (status: ${report.status}).` },
-      { status: 409 }
-    );
+    return apiError(409, `Report is not ready yet (status: ${report.status}).`, {
+      context: `POST /api/draft analysis=${analysisId} report=${analysis.report_id}`,
+    });
   }
 
   const submission = analysis.dq_submissions as unknown as {
@@ -64,12 +71,7 @@ export async function POST(request: NextRequest) {
       note: submission?.note ?? null,
     });
   } catch (err) {
-    return NextResponse.json(
-      {
-        error: err instanceof Error ? err.message : "Draft generation failed.",
-      },
-      { status: 502 }
-    );
+    return apiErrorFromCaught(err, `POST /api/draft analysis=${analysisId} (generateDraft)`);
   }
 
   const mentionsProduct = /reverseholo/i.test(draftText);
@@ -86,10 +88,10 @@ export async function POST(request: NextRequest) {
     .single();
 
   if (insertError || !draft) {
-    return NextResponse.json(
-      { error: insertError?.message ?? "Failed to store draft." },
-      { status: 500 }
-    );
+    return apiError(500, insertError?.message ?? "Failed to store draft.", {
+      context: `POST /api/draft analysis=${analysisId} (insert dq_drafts)`,
+      cause: insertError,
+    });
   }
 
   await supabase

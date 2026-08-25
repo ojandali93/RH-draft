@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { formatBytes, prepareImage, withTimeout } from "@/lib/images/prepare";
+import { StatusPill, type PillTone } from "@/components/StatusPill";
 
 export interface ImageDropzoneState {
   /** Every successfully uploaded image, in the order they were added. */
@@ -36,7 +37,6 @@ interface ImageItem {
   status: ItemStatus;
   path: string | null;
   error: string | null;
-  preparedFile: File | null;
   /** True if resizing was attempted and failed, and the original was uploaded instead. */
   resizeFailed: boolean;
 }
@@ -51,6 +51,14 @@ const STATUS_LABEL: Record<ItemStatus, string> = {
   uploading: "Uploading…",
   done: "Done",
   error: "Error",
+};
+
+const ITEM_STATUS_TONE: Record<ItemStatus, PillTone> = {
+  preparing: "neutral",
+  queued: "neutral",
+  uploading: "info",
+  done: "success",
+  error: "danger",
 };
 
 const IMAGE_EXTENSION_RE = /\.(jpe?g|png|webp|heic|heif|gif|bmp|tiff?)$/i;
@@ -101,6 +109,16 @@ export function ImageDropzone({
   const activeUploadsRef = useRef(0);
   const nextIndexRef = useRef(0);
   const firstUploadFiredRef = useRef(false);
+  /**
+   * Written synchronously in the same tick a file is enqueued, unlike
+   * itemsRef (which only catches up after React commits and the effect
+   * on line ~105 re-runs). uploadItem can run in the same tick as the
+   * enqueue — before that effect ever fires — so it must read the
+   * prepared file from here, never from itemsRef. See the Part 1 writeup
+   * in buildout-prompt.md: reading itemsRef here was the exact cause of
+   * items getting stuck on "uploading" forever with no fetch ever issued.
+   */
+  const preparedFilesRef = useRef<Map<string, File>>(new Map());
 
   useEffect(() => {
     itemsRef.current = items;
@@ -133,6 +151,9 @@ export function ImageDropzone({
     if (uploadError) throw new Error(uploadError.message);
 
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, status: "done", path } : it)));
+    // Uploaded successfully — the File object is no longer needed. Drop
+    // it so the map doesn't retain File bytes for the life of the page.
+    preparedFilesRef.current.delete(id);
 
     if (!firstUploadFiredRef.current) {
       firstUploadFiredRef.current = true;
@@ -143,17 +164,38 @@ export function ImageDropzone({
   async function uploadItem(id: string) {
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, status: "uploading" } : it)));
 
+    // Read from preparedFilesRef, not itemsRef: the call chain from
+    // prepareAndEnqueue into here is fully synchronous, so the useEffect
+    // that syncs itemsRef from `items` state hasn't run yet on the first
+    // pass through the queue — itemsRef would still hold the pre-update
+    // item with preparedFile: null. preparedFilesRef is written
+    // synchronously at enqueue time specifically so this read can't lag.
+    const preparedFile = preparedFilesRef.current.get(id);
     const item = itemsRef.current.find((it) => it.id === id);
-    if (!item?.preparedFile) return;
+
+    if (!preparedFile) {
+      // Must never be a silent `return` — the item was just set to
+      // "uploading" above, and with no fetch ever issued and no error
+      // thrown, nothing would ever move it off that status again.
+      console.error(`[ImageDropzone] no prepared file for item ${id}`);
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === id
+            ? { ...it, status: "error", error: "Internal error: prepared file missing." }
+            : it
+        )
+      );
+      return;
+    }
 
     try {
       await withTimeout(
-        uploadItemInner(id, item.preparedFile),
+        uploadItemInner(id, preparedFile),
         UPLOAD_TIMEOUT_MS,
-        `Uploading "${item.originalFile.name}"`
+        `Uploading "${item?.originalFile.name ?? "file"}"`
       );
     } catch (err) {
-      console.error(`[ImageDropzone] upload failed for "${item.originalFile.name}":`, err);
+      console.error(`[ImageDropzone] upload failed for "${item?.originalFile.name}":`, err);
       setItems((prev) =>
         prev.map((it) =>
           it.id === id
@@ -195,7 +237,6 @@ export function ImageDropzone({
           it.id === id
             ? {
                 ...it,
-                preparedFile: result.file,
                 preparedSize: result.file.size,
                 resizeFailed: result.resizeFailed,
                 status: "queued",
@@ -203,6 +244,11 @@ export function ImageDropzone({
             : it
         )
       );
+      // Written synchronously, in the same tick as the enqueue below —
+      // pumpQueue -> uploadItem can run before React re-renders and the
+      // itemsRef-syncing effect fires, so uploadItem must never depend on
+      // itemsRef already reflecting the setItems call above.
+      preparedFilesRef.current.set(id, result.file);
       uploadQueueRef.current.push(id);
       pumpQueue();
     } catch (err) {
@@ -237,7 +283,6 @@ export function ImageDropzone({
       status: "preparing",
       path: null,
       error: null,
-      preparedFile: null,
       resizeFailed: false,
     }));
     setItems((prev) => [...prev, ...newItems]);
@@ -255,7 +300,10 @@ export function ImageDropzone({
     const item = itemsRef.current.find((it) => it.id === id);
     if (!item) return;
 
-    if (item.preparedFile) {
+    // Same reasoning as uploadItem: preparedFilesRef, not item.preparedFile
+    // off itemsRef, is the source of truth for "is there already a
+    // prepared file for this id" — itemsRef can lag a render behind.
+    if (preparedFilesRef.current.has(id)) {
       // Failed during upload — the prepared file is still good, just
       // re-enter the upload queue rather than re-compressing.
       setItems((prev) =>
@@ -277,6 +325,7 @@ export function ImageDropzone({
       if (item) URL.revokeObjectURL(item.previewUrl);
       return prev.filter((it) => it.id !== id);
     });
+    preparedFilesRef.current.delete(id);
     setFrontId((prev) => (prev === id ? null : prev));
     setBackId((prev) => (prev === id ? null : prev));
   };
@@ -340,16 +389,12 @@ export function ImageDropzone({
           setIsDragging(false);
           if (!isDisabled) void addFiles(e.dataTransfer.files);
         }}
-        className={`flex min-h-40 cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed p-6 text-center transition-colors ${
-          isDragging
-            ? "border-neutral-900 bg-neutral-50"
-            : "border-neutral-300 hover:border-neutral-400"
+        className={`flex min-h-32 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed p-6 text-center transition-colors sm:min-h-40 ${
+          isDragging ? "border-accent bg-accent-wash" : "border-line hover:border-ink-muted"
         } ${isDisabled ? "pointer-events-none opacity-50" : ""}`}
       >
-        <p className="text-sm font-medium text-neutral-700">
-          Drop card images here, or click to choose files
-        </p>
-        <p className="text-xs text-neutral-500">
+        <p className="text-sm font-medium text-ink">Drop card images here, or tap to choose files</p>
+        <p className="text-xs text-ink-muted">
           Any order — pick Front and Back below once they&rsquo;re uploaded
         </p>
         <input
@@ -368,86 +413,91 @@ export function ImageDropzone({
           }}
         />
       </div>
-      {isDisabled && disabledReason && (
-        <p className="text-xs text-amber-600">{disabledReason}</p>
-      )}
+      {isDisabled && disabledReason && <p className="text-xs text-grade-fair">{disabledReason}</p>}
 
       {items.length > 0 && (
         <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           {items.map((item) => {
             const isFront = item.id === effectiveFrontId;
             const isBack = item.id === effectiveBackId;
+            const isDone = item.status === "done";
             return (
               <li
                 key={item.id}
-                className={`flex flex-col gap-1.5 rounded-md border p-2 ${
-                  isFront || isBack ? "border-neutral-900" : "border-neutral-200"
+                className={`flex flex-col gap-2 rounded-lg border bg-surface p-2 ${
+                  isFront || isBack ? "border-accent" : "border-line"
                 }`}
               >
-                <div className="group relative aspect-square overflow-hidden rounded-md bg-neutral-100">
+                <div className="group relative aspect-square overflow-hidden rounded-md bg-surface-sunk">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={item.previewUrl}
-                    alt=""
+                    alt={
+                      isFront
+                        ? "Selected front card photo"
+                        : isBack
+                          ? "Selected back card photo"
+                          : "Uploaded card photo"
+                    }
                     className="h-full w-full object-cover"
                   />
                   {(isFront || isBack) && (
-                    <span className="absolute left-1 top-1 rounded bg-neutral-900 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-white">
+                    <span className="absolute left-1.5 top-1.5 rounded bg-accent px-1.5 py-0.5 text-[10px] font-semibold uppercase text-accent-ink">
                       {isFront ? "Front" : "Back"}
                     </span>
                   )}
                   <button
                     type="button"
                     onClick={() => removeAt(item.id)}
-                    className="absolute right-1 top-1 hidden rounded-full bg-black/70 px-1.5 py-0.5 text-[10px] text-white group-hover:block"
+                    aria-label="Remove this image"
+                    className="absolute right-1.5 top-1.5 rounded-full bg-black/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
                   >
                     Remove
                   </button>
                 </div>
 
-                <div className="text-[11px] text-neutral-500">
-                  {item.preparedSize !== null ? (
-                    <span>
-                      {formatBytes(item.originalSize)}
-                      {item.preparedSize !== item.originalSize && (
-                        <> → {formatBytes(item.preparedSize)}</>
-                      )}
-                    </span>
-                  ) : (
-                    <span>{formatBytes(item.originalSize)}</span>
-                  )}
+                <div className="flex items-center justify-between gap-1">
+                  <span className="tnum text-[11px] text-ink-muted">
+                    {formatBytes(item.originalSize)}
+                    {item.preparedSize !== null && item.preparedSize !== item.originalSize && (
+                      <> → {formatBytes(item.preparedSize)}</>
+                    )}
+                  </span>
+                  <StatusPill
+                    label={item.status === "error" ? "Error" : STATUS_LABEL[item.status]}
+                    tone={ITEM_STATUS_TONE[item.status]}
+                    dot={false}
+                  />
                 </div>
                 {item.resizeFailed && (
-                  <div className="text-[11px] text-amber-600">
-                    Resize failed — uploaded at full size
+                  <p className="text-[11px] text-grade-fair">Resize failed — uploaded at full size</p>
+                )}
+                {item.status === "error" && (
+                  <div className="flex flex-col gap-1">
+                    {item.error && <p className="text-[11px] text-danger">{item.error}</p>}
+                    <button
+                      type="button"
+                      onClick={() => retry(item.id)}
+                      className="self-start rounded border border-danger px-1.5 py-0.5 text-[11px] font-medium text-danger hover:bg-danger-wash"
+                    >
+                      Retry
+                    </button>
                   </div>
                 )}
-                <div
-                  className={`text-[11px] ${
-                    item.status === "error" ? "text-rose-600" : "text-neutral-400"
-                  }`}
-                >
-                  {item.status === "error" && item.error ? item.error : STATUS_LABEL[item.status]}
-                </div>
-                {item.status === "error" && (
-                  <button
-                    type="button"
-                    onClick={() => retry(item.id)}
-                    className="self-start rounded border border-rose-300 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
-                  >
-                    Retry
-                  </button>
-                )}
 
-                <div className="flex gap-1">
+                {/* Segmented Front/Back control — one shape, two states. */}
+                <div
+                  role="group"
+                  aria-label="Choose Front or Back"
+                  className="grid grid-cols-2 gap-0.5 rounded-md bg-surface-sunk p-0.5"
+                >
                   <button
                     type="button"
                     onClick={() => setFront(item.id)}
-                    disabled={item.status !== "done"}
-                    className={`flex-1 rounded border px-1.5 py-0.5 text-[11px] font-medium disabled:opacity-40 ${
-                      isFront
-                        ? "border-neutral-900 bg-neutral-900 text-white"
-                        : "border-neutral-300 text-neutral-600 hover:bg-neutral-50"
+                    disabled={!isDone}
+                    aria-pressed={isFront}
+                    className={`rounded px-1.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                      isFront ? "bg-surface text-ink shadow-sm" : "text-ink-muted hover:text-ink"
                     }`}
                   >
                     Front
@@ -455,11 +505,10 @@ export function ImageDropzone({
                   <button
                     type="button"
                     onClick={() => setBack(item.id)}
-                    disabled={item.status !== "done"}
-                    className={`flex-1 rounded border px-1.5 py-0.5 text-[11px] font-medium disabled:opacity-40 ${
-                      isBack
-                        ? "border-neutral-900 bg-neutral-900 text-white"
-                        : "border-neutral-300 text-neutral-600 hover:bg-neutral-50"
+                    disabled={!isDone}
+                    aria-pressed={isBack}
+                    className={`rounded px-1.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                      isBack ? "bg-surface text-ink shadow-sm" : "text-ink-muted hover:text-ink"
                     }`}
                   >
                     Back

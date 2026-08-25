@@ -1,6 +1,8 @@
+import Link from "next/link";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getReport, type GradingReport } from "@/lib/grading/client";
 import { recordOutcome } from "./actions";
+import { Age } from "@/components/Age";
 
 export const dynamic = "force-dynamic";
 
@@ -71,6 +73,8 @@ async function getDueOutcomes(): Promise<DuePost[]> {
   return due;
 }
 
+const fieldClasses = "rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink focus:border-accent focus:outline-none";
+
 export default async function OutcomesPage() {
   const due = await getDueOutcomes();
 
@@ -78,29 +82,34 @@ export default async function OutcomesPage() {
     <div className="flex flex-col gap-6">
       <div>
         <h1 className="text-xl font-semibold">Outcomes</h1>
-        <p className="text-sm text-neutral-500">
-          Posts you&rsquo;ve replied to whose card hasn&rsquo;t come back from
-          grading yet. Recording the actual grade writes straight into
-          ai_grading_reports — the same table the product uses for its
-          own calibration — there&rsquo;s no separate local record.
+        <p className="mt-1 text-sm text-ink-muted">
+          Posts you&rsquo;ve replied to whose card hasn&rsquo;t come back from grading yet. Recording
+          the actual grade writes straight into ai_grading_reports — the same table the product uses
+          for its own calibration — there&rsquo;s no separate local record.
         </p>
       </div>
 
       {due.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-neutral-300 p-10 text-center text-sm text-neutral-500">
-          Nothing due for a follow-up check right now.
+        <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-line p-10 text-center">
+          <p className="text-sm text-ink-muted">Nothing due for a follow-up check right now.</p>
+          <Link
+            href="/queue"
+            className="rounded-md border border-line px-4 py-2 text-sm font-medium hover:bg-surface-sunk"
+          >
+            Back to the queue
+          </Link>
         </div>
       ) : (
         <ul className="flex flex-col gap-3">
           {due.map((item) => (
             <li
               key={item.submissionId}
-              className="flex flex-col gap-3 rounded-lg border border-neutral-200 bg-white px-4 py-3"
+              className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-4 py-3"
             >
               <div className="flex flex-col">
-                <span className="font-medium">{item.title || item.redditUrl}</span>
-                <span className="text-xs text-neutral-500">
-                  Posted {new Date(item.postedAt).toLocaleDateString()}
+                <span className="font-medium text-ink">{item.title || item.redditUrl}</span>
+                <span className="text-xs text-ink-muted">
+                  Posted <Age since={item.postedAt} /> ago
                   {item.permalink && (
                     <>
                       {" · "}
@@ -108,7 +117,7 @@ export default async function OutcomesPage() {
                         href={item.permalink}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-blue-600 hover:underline"
+                        className="text-accent hover:underline"
                       >
                         view thread
                       </a>
@@ -119,14 +128,9 @@ export default async function OutcomesPage() {
 
               <form action={recordOutcome} className="flex flex-wrap items-end gap-2">
                 <input type="hidden" name="report_id" value={item.reportId} />
-                <label className="flex flex-col gap-1 text-xs text-neutral-500">
+                <label className="flex flex-col gap-1 text-xs text-ink-muted">
                   Company
-                  <select
-                    name="company"
-                    required
-                    defaultValue=""
-                    className="rounded-md border border-neutral-300 px-2 py-1 text-sm"
-                  >
+                  <select name="company" required defaultValue="" className={fieldClasses}>
                     <option value="" disabled>
                       Choose…
                     </option>
@@ -137,7 +141,7 @@ export default async function OutcomesPage() {
                     ))}
                   </select>
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-neutral-500">
+                <label className="flex flex-col gap-1 text-xs text-ink-muted">
                   Grade
                   <input
                     type="number"
@@ -146,20 +150,16 @@ export default async function OutcomesPage() {
                     min="1"
                     max="10"
                     required
-                    className="w-20 rounded-md border border-neutral-300 px-2 py-1 text-sm"
+                    className={`tnum w-20 ${fieldClasses}`}
                   />
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-neutral-500">
+                <label className="flex flex-col gap-1 text-xs text-ink-muted">
                   Cert # (optional)
-                  <input
-                    type="text"
-                    name="cert"
-                    className="w-32 rounded-md border border-neutral-300 px-2 py-1 text-sm"
-                  />
+                  <input type="text" name="cert" className={`w-32 ${fieldClasses}`} />
                 </label>
                 <button
                   type="submit"
-                  className="rounded-md bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700"
+                  className="rounded-md bg-accent px-4 py-1.5 text-sm font-medium text-accent-ink hover:opacity-90"
                 >
                   Record
                 </button>

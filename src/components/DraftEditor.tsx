@@ -17,13 +17,16 @@ interface DraftEditorProps {
 /**
  * Editable textarea for a suggested reply, plus a copy-to-clipboard
  * button. This component has no knowledge of Reddit's API and contains
- * no code path that posts anything anywhere.
+ * no code path that posts anything anywhere. Copy is the single most
+ * important action on the whole review screen — it gets full-width,
+ * high-contrast, unmissable treatment.
  */
 export function DraftEditor({ initialBody, onChange, onCopy }: DraftEditorProps) {
   const [body, setBody] = useState(initialBody);
   const [copied, setCopied] = useState(false);
 
   const wordCount = body.trim() ? body.trim().split(/\s+/).length : 0;
+  const outOfRange = wordCount < 80 || wordCount > 150;
 
   const handleChange = (value: string) => {
     setBody(value);
@@ -48,29 +51,26 @@ export function DraftEditor({ initialBody, onChange, onCopy }: DraftEditorProps)
         value={body}
         onChange={(e) => handleChange(e.target.value)}
         rows={8}
-        className="w-full rounded-md border border-neutral-300 p-3 text-sm leading-relaxed focus:border-neutral-500 focus:outline-none"
+        aria-label="Draft reply text"
+        className="w-full rounded-md border border-line bg-surface p-3 text-sm leading-relaxed text-ink focus:border-accent focus:outline-none"
       />
-      <div className="flex items-center justify-between">
-        <span
-          className={`text-xs ${
-            wordCount < 80 || wordCount > 150
-              ? "text-amber-600"
-              : "text-neutral-500"
-          }`}
-        >
-          {wordCount} words {wordCount < 80 || wordCount > 150 ? "(target 80–150)" : ""}
+      <div className="flex items-center justify-between gap-3">
+        <span className={`tnum text-xs ${outOfRange ? "text-grade-fair" : "text-ink-muted"}`}>
+          {wordCount} words {outOfRange ? "(target 80–150)" : ""}
         </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="rounded-md bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700"
+          className={`rounded-md px-5 py-2.5 text-sm font-semibold transition-colors ${
+            copied ? "bg-grade-gem text-white" : "bg-accent text-accent-ink hover:opacity-90"
+          }`}
         >
-          {copied ? "Copied" : "Copy"}
+          {copied ? "Copied ✓" : "Copy draft"}
         </button>
       </div>
-      <p className="text-xs text-neutral-400">
-        Copies to your clipboard only. Paste and post it yourself on Reddit —
-        this tool never posts for you.
+      <p className="text-xs text-ink-muted">
+        Copies to your clipboard only. Paste and post it yourself on Reddit — this tool never posts
+        for you.
       </p>
     </div>
   );

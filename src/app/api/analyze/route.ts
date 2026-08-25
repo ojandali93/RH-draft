@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { startAnalysis } from "@/lib/grading/client";
+import { apiError, apiErrorFromCaught } from "@/lib/apiError";
 
 const MIME_BY_EXT: Record<string, string> = {
   jpg: "image/jpeg",
@@ -46,10 +47,7 @@ export async function POST(request: NextRequest) {
   const submissionId = body?.submissionId;
 
   if (typeof submissionId !== "string") {
-    return NextResponse.json(
-      { error: "submissionId is required." },
-      { status: 400 }
-    );
+    return apiError(400, "submissionId is required.", { context: "POST /api/analyze" });
   }
 
   const supabase = createServiceRoleClient();
@@ -61,21 +59,19 @@ export async function POST(request: NextRequest) {
     .single();
 
   if (submissionError || !submission) {
-    return NextResponse.json(
-      { error: "Submission not found." },
-      { status: 404 }
-    );
+    return apiError(404, "Submission not found.", {
+      context: `POST /api/analyze submission=${submissionId}`,
+      cause: submissionError,
+    });
   }
 
   const frontPath: string | null = submission.front_path;
   const backPath: string | null = submission.back_path;
   if (!frontPath || !backPath) {
-    return NextResponse.json(
-      {
-        error:
-          "This submission is missing a front and/or back image — choose both on /submit or /review before grading.",
-      },
-      { status: 400 }
+    return apiError(
+      400,
+      "This submission is missing a front and/or back image — choose both on /submit or /review before grading.",
+      { context: `POST /api/analyze submission=${submissionId}` }
     );
   }
 
@@ -86,10 +82,10 @@ export async function POST(request: NextRequest) {
       downloadAsBase64(supabase, backPath),
     ]);
   } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to read images." },
-      { status: 500 }
-    );
+    return apiError(500, err instanceof Error ? err.message : "Failed to read images.", {
+      context: `POST /api/analyze submission=${submissionId} (download)`,
+      cause: err,
+    });
   }
 
   let reportId: string;
@@ -103,12 +99,7 @@ export async function POST(request: NextRequest) {
       setName: submission.set_name ?? undefined,
     });
   } catch (err) {
-    return NextResponse.json(
-      {
-        error: err instanceof Error ? err.message : "Grading model call failed.",
-      },
-      { status: 502 }
-    );
+    return apiErrorFromCaught(err, `POST /api/analyze submission=${submissionId} (startAnalysis)`);
   }
 
   const { data: analysis, error: insertError } = await supabase
@@ -122,10 +113,10 @@ export async function POST(request: NextRequest) {
     .single();
 
   if (insertError || !analysis) {
-    return NextResponse.json(
-      { error: insertError?.message ?? "Failed to store analysis." },
-      { status: 500 }
-    );
+    return apiError(500, insertError?.message ?? "Failed to store analysis.", {
+      context: `POST /api/analyze submission=${submissionId} (insert dq_analyses, report=${reportId})`,
+      cause: insertError,
+    });
   }
 
   await supabase

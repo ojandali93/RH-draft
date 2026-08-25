@@ -3,4 +3,159 @@
 @theme inline {
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+
+  /* Re-exposed as Tailwind color utilities (bg-surface, text-ink, …) —
+     "inline" keeps these as live var() references, not baked-in values,
+     so the dark-mode overrides below still apply at paint time. */
+  --color-ground: var(--ground);
+  --color-surface: var(--surface);
+  --color-surface-sunk: var(--surface-sunk);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-wash: var(--accent-wash);
+
+  --color-grade-gem: var(--grade-gem);
+  --color-grade-strong: var(--grade-strong);
+  --color-grade-fair: var(--grade-fair);
+  --color-grade-weak: var(--grade-weak);
+  --color-grade-gem-wash: var(--grade-gem-wash);
+  --color-grade-strong-wash: var(--grade-strong-wash);
+  --color-grade-fair-wash: var(--grade-fair-wash);
+  --color-grade-weak-wash: var(--grade-weak-wash);
+
+  --color-danger: var(--danger);
+  --color-danger-wash: var(--danger-wash);
+}
+
+/*
+ * Design tokens — graded-card-slab instrument, not a marketing page.
+ * Neutrals carry a slight blue bias toward --accent rather than sitting
+ * pure grey. Grade semantics (--grade-*) are deliberately separate from
+ * --accent: the accent means "the app," the grade colors mean "the
+ * measurement," and the two must never be interchangeable.
+ *
+ * The complete light palette is defined here, on bare :root, first.
+ * Dark mode only overrides the tokens that change — never the reverse —
+ * so a token's only definition is never buried inside a media query.
+ */
+:root {
+  --ground: #f7f8fa;
+  --surface: #ffffff;
+  --surface-sunk: #edf0f3;
+  --ink: #14191f;
+  --ink-muted: #5e6b78;
+  --line: #d8dee4;
+  --accent: #106570;
+  --accent-ink: #ffffff;
+
+  --grade-gem: #1f7a5a;
+  --grade-strong: #2d6a9f;
+  --grade-fair: #9a6b12;
+  --grade-weak: #8a5a52;
+
+  /* Same hues, low-alpha, for badge/pill fills behind their own text color. */
+  --grade-gem-wash: color-mix(in srgb, var(--grade-gem) 12%, transparent);
+  --grade-strong-wash: color-mix(in srgb, var(--grade-strong) 12%, transparent);
+  --grade-fair-wash: color-mix(in srgb, var(--grade-fair) 14%, transparent);
+  --grade-weak-wash: color-mix(in srgb, var(--grade-weak) 12%, transparent);
+  --accent-wash: color-mix(in srgb, var(--accent) 10%, transparent);
+
+  --danger: #a23b3b;
+  --danger-wash: color-mix(in srgb, var(--danger) 12%, transparent);
+
+  --focus-ring: var(--accent);
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #0e1216;
+    --surface: #161c22;
+    --surface-sunk: #1e262e;
+    --ink: #e6ebf0;
+    --ink-muted: #8a98a6;
+    --line: #2a343d;
+    --accent: #5ec2ce;
+    --accent-ink: #0e1216;
+
+    --grade-gem-wash: color-mix(in srgb, var(--grade-gem) 22%, transparent);
+    --grade-strong-wash: color-mix(in srgb, var(--grade-strong) 22%, transparent);
+    --grade-fair-wash: color-mix(in srgb, var(--grade-fair) 24%, transparent);
+    --grade-weak-wash: color-mix(in srgb, var(--grade-weak) 22%, transparent);
+    --accent-wash: color-mix(in srgb, var(--accent) 16%, transparent);
+    --danger-wash: color-mix(in srgb, var(--danger) 22%, transparent);
+
+    color-scheme: dark;
+  }
+}
+
+/* An explicit user toggle (data-theme) always wins over prefers-color-scheme. */
+:root[data-theme="dark"] {
+  --ground: #0e1216;
+  --surface: #161c22;
+  --surface-sunk: #1e262e;
+  --ink: #e6ebf0;
+  --ink-muted: #8a98a6;
+  --line: #2a343d;
+  --accent: #5ec2ce;
+  --accent-ink: #0e1216;
+
+  --grade-gem-wash: color-mix(in srgb, var(--grade-gem) 22%, transparent);
+  --grade-strong-wash: color-mix(in srgb, var(--grade-strong) 22%, transparent);
+  --grade-fair-wash: color-mix(in srgb, var(--grade-fair) 24%, transparent);
+  --grade-weak-wash: color-mix(in srgb, var(--grade-weak) 22%, transparent);
+  --accent-wash: color-mix(in srgb, var(--accent) 16%, transparent);
+  --danger-wash: color-mix(in srgb, var(--danger) 22%, transparent);
+
+  color-scheme: dark;
+}
+
+* {
+  border-color: var(--line);
+}
+
+html {
+  height: 100%;
+}
+
+body {
+  background: var(--ground);
+  color: var(--ink);
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+/* Every number in the app — grades, subgrades, ratios, byte counts,
+   counters — uses tabular figures so a changing digit never reshuffles
+   the layout around it. */
+.tnum {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* One focus treatment, used everywhere, always visible. */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
